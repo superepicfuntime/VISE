@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 8
+#define VISE_ABI_MINOR 9
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -262,13 +262,23 @@ typedef int32_t (VISE_CALL *vise_pause_command_fn)(
     const vise_pause_command_v1 *command);
 
 typedef struct vise_pause_entry_desc_v1 {
-    uint32_t size;                    /* Must be sizeof(vise_pause_entry_desc_v1) */
-    uint32_t flags;                   /* Reserved; must be 0 in ABI 1.5 */
+    uint32_t size;                    /* Size of this descriptor, including any extension */
+    uint32_t flags;                   /* 0, or VISE_PAUSE_ENTRY_ORDERED in ABI 1.9 */
     vise_str_view_t label;            /* 1..255 UTF-8 bytes, no control characters */
     vise_pause_select_fn on_select;   /* Required: selection callback */
     vise_pause_command_fn on_command; /* Optional: command handler while page active */
     void *user;                       /* Opaque pointer passed to callbacks */
 } vise_pause_entry_desc_v1;
+
+/* Optional ordering extension for register_pause_entry (ABI 1.9,
+ * "pause_menu_order" capability). Pass &entry with entry.size set to the
+ * size of this structure and entry.flags set to VISE_PAUSE_ENTRY_ORDERED.
+ * Smaller order values appear first; the default is 0. */
+enum { VISE_PAUSE_ENTRY_ORDERED = 1u };
+typedef struct vise_pause_entry_ordered_desc_v1 {
+    vise_pause_entry_desc_v1 entry;
+    int32_t order;
+} vise_pause_entry_ordered_desc_v1;
 
 /* A hook on one function of the matched game image (ABI 1.6, "hooks"
  * capability). The function is named by its offset from the image base

@@ -6998,9 +6998,9 @@ private:
                         return;
                     const vise::offline::Core::PauseMenuBackend backend{
                         &g_game_ui,
-                        [](void* user, std::string_view label, uint32_t* out_id) noexcept {
+                        [](void* user, std::string_view label, int32_t order, uint32_t* out_id) noexcept {
                             return vise::core::game_ui_pause_plugin_row_add(
-                                *static_cast<vise::core::GameUiRuntime*>(user), label, out_id);
+                                *static_cast<vise::core::GameUiRuntime*>(user), label, order, out_id);
                         },
                         [](void* user, uint32_t row_id) noexcept {
                             return vise::core::game_ui_pause_plugin_row_remove(

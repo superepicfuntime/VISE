@@ -44,7 +44,7 @@ public:
 
     struct PauseMenuBackend {
         void* user = nullptr;
-        vise_status_t (*add_row)(void* user, std::string_view label,
+        vise_status_t (*add_row)(void* user, std::string_view label, int32_t order,
                                  uint32_t* out_row_id) noexcept = nullptr;
         vise_status_t (*remove_row)(void* user, uint32_t row_id) noexcept = nullptr;
         vise_status_t (*set_page_active)(void* user, uint32_t row_id, bool active,
@@ -392,7 +392,7 @@ private:
                           vise_handle_t& handle) noexcept;
     vise_status_t add_key(Plugin& owner, vise_key_fn callback, void* user,
                           vise_handle_t& handle) noexcept;
-    vise_status_t add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v1& desc,
+    vise_status_t add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v1& desc, int32_t order,
                                   vise_handle_t& handle) noexcept;
     vise_status_t remove_pause_entry(Plugin& owner, vise_handle_t handle) noexcept;
     vise_status_t update_pause_page_state(Plugin& owner, vise_handle_t handle, bool active,

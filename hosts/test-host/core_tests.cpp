@@ -2251,12 +2251,14 @@ struct MockPauseBackendState {
     uint32_t active_row = 0u;
     uint32_t last_restored_row = 0u;
     uint32_t last_removed_row = 0u;
+    int32_t last_order = 0;
 };
 
-vise_status_t mock_pause_add(void* user, std::string_view, uint32_t* out_id) noexcept
+vise_status_t mock_pause_add(void* user, std::string_view, int32_t order, uint32_t* out_id) noexcept
 {
     auto& s = *static_cast<MockPauseBackendState*>(user);
     ++s.add_calls;
+    s.last_order = order;
     *out_id = s.next_id++;
     return VISE_OK;
 }
@@ -2492,6 +2494,48 @@ bool abi_15_pause_menu()
 }
 
 
+bool pause_order_registration()
+{
+    MockPauseBackendState state{};
+    const Core::PauseMenuBackend backend{&state, mock_pause_add, mock_pause_remove,
+                                         mock_pause_set_active};
+    Core core;
+    core.set_pause_menu_backend(&backend);
+    Core::Plugin plugin(core);
+    CHECK(plugin.start(init_first) == VISE_OK);
+    const vise::Host api(first_api);
+    CHECK(api.has_capability("pause_menu_order"));
+
+    vise_pause_entry_desc_v1 normal{};
+    normal.size = sizeof(normal);
+    normal.label = vise::view("Normal");
+    normal.on_select = pause_test_select;
+    vise_handle_t normal_handle{};
+    CHECK(api.register_pause_entry(&normal, &normal_handle) == VISE_OK);
+    CHECK(state.last_order == 0);
+
+    auto invalid = normal;
+    invalid.flags = 2u;
+    vise_handle_t invalid_handle{};
+    CHECK(api.register_pause_entry(&invalid, &invalid_handle) == VISE_ERR_INVALID_ARG);
+    CHECK(invalid_handle.id == 0u);
+
+    vise_pause_entry_ordered_desc_v1 ordered{};
+    ordered.entry = normal;
+    ordered.entry.label = vise::view("Earlier");
+    ordered.entry.flags = VISE_PAUSE_ENTRY_ORDERED;
+    ordered.order = -42;
+    vise_handle_t ordered_handle{};
+    CHECK(api.register_pause_entry(&ordered.entry, &ordered_handle) == VISE_ERR_INVALID_ARG);
+    ordered.entry.size = sizeof(ordered);
+    CHECK(api.register_pause_entry(&ordered.entry, &ordered_handle) == VISE_OK);
+    CHECK(state.last_order == -42);
+    CHECK(api.unregister_pause_entry(ordered_handle) == VISE_OK);
+    CHECK(api.unregister_pause_entry(normal_handle) == VISE_OK);
+    plugin.stop();
+    return true;
+}
+
 struct LogCapture {
     const vise_host_api_v1* host = nullptr;
     std::vector<uint64_t> sequences;
@@ -2722,7 +2766,7 @@ int main(int argc, char** argv)
         return callback_drain() ? 0 : 1;
 
     if (scenario == "pause_menu_abi")
-        return abi_15_pause_menu() ? 0 : 1;
+        return (abi_15_pause_menu() && pause_order_registration()) ? 0 : 1;
 
     if (scenario == "log_read_abi")
         return abi_16_log_read() ? 0 : 1;

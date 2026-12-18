@@ -2,7 +2,7 @@
 
 The public interface is `sdk/include/vise.h`. `vise.hpp` is a header-only C++20 wrapper over the same types. Nothing in the wrapper crosses a DLL boundary as a C++ object: no STL containers, no exceptions, no vtables of our own.
 
-Current version: **1.8** (`VISE_ABI_MAJOR = 1`, `VISE_ABI_MINOR = 8`). ABI 1.8 is strictly append-only and remains backward compatible with compiled ABI 1.0–1.7 plugins. The CMake SDK package version follows the project release. See the [offline release checklist](offline-release-checklist.md) for the package and export checks, and [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md) for the full native dispatch contract.
+Current version: **1.9** (`VISE_ABI_MAJOR = 1`, `VISE_ABI_MINOR = 9`). ABI 1.9 adds an optional pause-entry descriptor extension and remains backward compatible with compiled ABI 1.0–1.8 plugins. The CMake SDK package version follows the project release. See the [offline release checklist](offline-release-checklist.md) for the package and export checks, and [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md) for the full native dispatch contract.
 
 ## Game UI bridge
 
@@ -93,6 +93,14 @@ ABI 1.8 appends sized, weighted text directly after `measure_text` on `vise_draw
 - `measure_text_px(ctx, text, size_px, weight, out_width, out_height)` measures the same way (`0` for an invalid size).
 
 `draw_text` and `measure_text` also draw the default font from the nearest rasterised size now, so `font_scale` text is sharp too.
+
+ABI 1.9 adds the `"pause_menu_order"` capability to `register_pause_entry`. When available,
+pass a `vise_pause_entry_ordered_desc_v1` using `&desc.entry`, set `entry.size` to the size
+of the extended descriptor and `entry.flags` to `VISE_PAUSE_ENTRY_ORDERED`, and set the signed
+`order` field. Smaller values appear first among mod rows, after the stock rows. Entries without
+the extension use order zero; equal values retain the existing slot order. The order takes effect
+when the pause menu is next built. Older hosts do not understand this flag, so query the capability
+first and use the original descriptor when it is unavailable.
 
 Arguments and return values cross `invoke_native` and `invoke_interface` through the fixed-capacity, allocation-free `vise_native_ctx_v1` struct (`size`, `arg_count` up to `VISE_NATIVE_MAX_ARGS = 16`, `return_count` up to `VISE_NATIVE_MAX_RETURNS = 4`, `flags = 0`, `args[16]`, `returns[4]`). Each 64-bit slot matches an 8-byte RAGE script stack cell (16-byte entity handles and 3D vectors span 2 consecutive slots). Plugins must check `query_capability("natives")` before calling native APIs and may call `invoke_native` / `invoke_interface` only on the active script thread (`VISE_ERR_UNAVAILABLE` during init, overlay UI dispatch, and shutdown). See [docs/natives-abi-1.1.md](natives-abi-1.1.md) for slot encoding rules and error codes.
 

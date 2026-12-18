@@ -118,6 +118,7 @@ struct GameUiGame {
     void (*pause_attach)(void* node, void* root, uint8_t first) = nullptr;
     void (*pause_send)(void* widget, void* message) = nullptr;
     int (*pause_route)(void* router, void* event) = nullptr;
+    void (*pause_lose_focus)(void* widget, uint8_t reason) = nullptr;
     // The title's source-element attribute lookup (the stack-panel type test).
     void* (*pause_find_attribute)(void* element, const char* name) = nullptr;
     // The title's own panel test: returns the widget when it can hold children.
@@ -353,6 +354,7 @@ struct GameUiRuntime {
         bool custom_page_active = false; // plugin's own settings page is active
         uint32_t id = 0u;
         uint32_t label = 0u;  // text-hook heading hash
+        int32_t order = 0;    // native pause rows sort in ascending order
         uint32_t button = 0u; // text-hook button label hash
         std::string body;
         void* widget = nullptr; // the row widget found at attach
@@ -368,6 +370,7 @@ struct GameUiRuntime {
         bool changed = false;  // set by the value-change detour
     };
     std::mutex pause_mutex; // guards pause rows, source visits, focus and callbacks
+    std::array<void*, 12> pause_widgets{};
     std::array<PauseRowEntry, 4> pause_rows{};
     std::atomic<uint32_t> pause_active_rows{0u};
     std::array<void*, 8> pause_sources{};
@@ -898,7 +901,7 @@ void game_ui_set_radio_ready(GameUiRuntime& runtime, bool hook_installed) noexce
 void game_ui_set_pause_ready(GameUiRuntime& runtime, bool ready) noexcept;
 void game_ui_set_settings_ready(GameUiRuntime& runtime, bool ready) noexcept;
 vise_status_t game_ui_pause_plugin_row_add(
-    GameUiRuntime& runtime, std::string_view label, uint32_t* out_id) noexcept;
+    GameUiRuntime& runtime, std::string_view label, int32_t order, uint32_t* out_id) noexcept;
 vise_status_t game_ui_pause_plugin_row_remove(
     GameUiRuntime& runtime, uint32_t id) noexcept;
 vise_status_t game_ui_pause_plugin_set_page_active(

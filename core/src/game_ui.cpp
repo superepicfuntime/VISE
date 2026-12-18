@@ -385,6 +385,10 @@ constexpr SymbolSpec pause_symbols[] = {
     {"pause.is_panel", 0x593240u,
      "56 57 48 83 EC 28 48 8D 7C 24 24 48 89 CE 48 89 F9"},
 };
+constexpr SymbolSpec pause_lose_focus_symbol[] = {
+    {"pause.lose_focus", 0x230B540u,
+     "56 57 53 48 83 EC 40 48 8D 7C 24 28 48 89 CE"},
+};
 
 // Settings: the native rows builder.
 constexpr SymbolSpec settings_symbols[] = {
@@ -4280,6 +4284,7 @@ vise_status_t pause_row_add_impl(
     free_slot->custom_page_active = false;
     free_slot->id = id;
     free_slot->label = label_hash;
+    free_slot->order = 0;
     free_slot->button = button_hash;
     free_slot->body = text;
     free_slot->widget = nullptr;
@@ -4806,6 +4811,28 @@ void set_text_hashes(
         set_text_hashes(runtime, children[i], hash, depth + 1u);
 }
 
+struct OrderedPauseRows {
+    std::array<std::size_t, pause_max_rows> indices{};
+    std::size_t count = 0u;
+};
+
+OrderedPauseRows ordered_pause_rows(const GameUiRuntime& runtime) noexcept
+{
+    OrderedPauseRows ordered{};
+    for (std::size_t i = 0; i < runtime.pause_rows.size(); ++i) {
+        if (!runtime.pause_rows[i].active)
+            continue;
+        std::size_t position = ordered.count++;
+        while (position > 0u &&
+               runtime.pause_rows[ordered.indices[position - 1u]].order > runtime.pause_rows[i].order) {
+            ordered.indices[position] = ordered.indices[position - 1u];
+            --position;
+        }
+        ordered.indices[position] = i;
+    }
+    return ordered;
+}
+
 struct AttachWalk {
     GameUiRuntime* runtime = nullptr;
     std::size_t nodes = 0u;
@@ -4862,6 +4889,7 @@ void attach_walk(AttachWalk& walk, void* node, std::size_t depth) noexcept
             {
                 std::lock_guard<std::mutex> guard(walk.runtime->pause_mutex);
                 walk.runtime->pause_focused = -1;
+                walk.runtime->pause_widgets = rows;
             }
         }
     }
@@ -4936,21 +4964,116 @@ bool push_settings_row(GameUiRuntime& runtime, void* section, void* row) noexcep
 
 struct PauseInsertCall {
     GameUiRuntime* runtime = nullptr;
+    void* source = nullptr;
     void* settings = nullptr;
+    std::array<uint32_t, pause_max_rows> ids{};
     std::size_t wanted = 0u;
+    bool failed = false;
 };
+
+struct PauseSourceName {
+    char* bytes = nullptr;
+    std::size_t size = 0u;
+    std::size_t capacity = 0u;
+};
+
+PauseSourceName pause_source_name(void* row) noexcept
+{
+    if (!row)
+        return {};
+    void* node = read_pointer(row, source_first_child_offset);
+    for (unsigned i = 0; node && i < 64u;
+         ++i, node = read_pointer(node, source_next_sibling_offset)) {
+        const char* const tag = static_cast<const char*>(read_pointer(node, 0u));
+        if (!tag || std::strcmp(tag, "Name") != 0)
+            continue;
+        if ((read_u8(node, 0x1au) & 0x20u) == 0u)
+            return {};
+        auto* const bytes = static_cast<char*>(read_pointer(node, 0x50u));
+        const uint32_t size = read_u32(node, 0x58u);
+        const uint32_t capacity = read_u32(node, 0x5cu);
+        if (!bytes || size < 2u || size > 256u || bytes[size - 1u] != '\0')
+            return {};
+        return {bytes, size, capacity};
+    }
+    return {};
+}
+
+uint32_t pause_name_hash(const char* name, std::size_t size) noexcept
+{
+    uint32_t hash = 0u;
+    for (std::size_t i = 0; i < size && name[i] != '\0'; ++i) {
+        const auto byte = static_cast<uint8_t>(name[i]);
+        if (byte >= 0x80u)
+            return 0u;
+        hash += byte;
+        hash += hash << 10u;
+        hash ^= hash >> 6u;
+    }
+    hash += hash << 3u;
+    hash ^= hash >> 11u;
+    return hash + (hash << 15u);
+}
 
 void pause_insert_thunk(void* user) noexcept
 {
     auto& call = *static_cast<PauseInsertCall*>(user);
     if (!call.runtime || !call.runtime->game.pause_copy_element ||
-        !call.runtime->game.pause_insert_after)
+        !call.runtime->game.pause_insert_after) {
+        call.failed = true;
         return;
+    }
+    const PauseSourceName original_name = pause_source_name(call.settings);
+    constexpr char settings_name[] = "PREFAB_List_Item_Settings";
+    if (!original_name.bytes || original_name.size != sizeof(settings_name) + 1u ||
+        std::memcmp(original_name.bytes, settings_name, sizeof(settings_name)) != 0) {
+        call.failed = true;
+        return;
+    }
+    std::array<uint32_t, source_rows_before_settings + 1u + pause_max_rows> hashes{};
+    for (std::size_t i = 0; i <= source_rows_before_settings; ++i) {
+        const PauseSourceName name = pause_source_name(source_child_at(call.source, uint32_t(i)));
+        if (!name.bytes) {
+            call.failed = true;
+            return;
+        }
+        hashes[i] = pause_name_hash(name.bytes, name.size);
+        if (hashes[i] == 0u) {
+            call.failed = true;
+            return;
+        }
+    }
+    std::array<std::array<char, sizeof(settings_name) + 1u>, pause_max_rows> names{};
+    for (std::size_t i = 0; i < call.wanted; ++i) {
+        std::memcpy(names[i].data(), original_name.bytes, original_name.size);
+        // The game builds focus paths from case-sensitive widget names. Keep the
+        // copied buffer's size and terminators while making each row name unique.
+        char suffix[9]{};
+        std::snprintf(suffix, sizeof(suffix), "%08X", call.ids[i]);
+        std::memcpy(names[i].data() + sizeof(settings_name) - 9u, suffix, 8u);
+        const uint32_t hash = pause_name_hash(names[i].data(), names[i].size());
+        const auto end = hashes.begin() + source_rows_before_settings + 1u + i;
+        if (!hash || std::find(hashes.begin(), end, hash) != end) {
+            call.failed = true;
+            return;
+        }
+        *end = hash;
+    }
     void* previous = call.settings;
     for (std::size_t i = 0; i < call.wanted && call.settings && previous; ++i) {
         void* const copy = call.runtime->game.pause_copy_element(call.settings);
-        if (!copy)
+        if (!copy) {
+            call.failed = true;
             break;
+        }
+        const PauseSourceName name = pause_source_name(copy);
+        if (!name.bytes || name.bytes == original_name.bytes ||
+            name.size != original_name.size || name.capacity < name.size ||
+            std::memcmp(name.bytes, original_name.bytes, name.size) != 0) {
+            call.failed = true;
+            break;
+        }
+        std::memcpy(name.bytes, names[i].data(), name.size);
         call.runtime->game.pause_insert_after(copy, previous);
         previous = copy;
     }
@@ -16670,7 +16793,7 @@ struct PauseCallbackInflightGuard {
 } // namespace
 
 vise_status_t game_ui_pause_plugin_row_add(
-    GameUiRuntime& runtime, std::string_view label, uint32_t* out_id) noexcept
+    GameUiRuntime& runtime, std::string_view label, int32_t order, uint32_t* out_id) noexcept
 {
     if (!out_id)
         return VISE_ERR_INVALID_ARG;
@@ -16713,6 +16836,7 @@ vise_status_t game_ui_pause_plugin_row_add(
     free_slot->custom_page_active = false;
     free_slot->id = id;
     free_slot->label = label_hash;
+    free_slot->order = order;
     free_slot->button = 0u;
     free_slot->body = text;
     free_slot->widget = nullptr;
@@ -16826,12 +16950,16 @@ extern "C" void VISE_CALL game_ui_pause_parse_array(
     }
 
     std::size_t wanted = 0u;
+    std::array<uint32_t, pause_max_rows> ids{};
     {
         std::lock_guard<std::mutex> guard(runtime->pause_mutex);
         auto& sources = runtime->pause_sources;
         // The sizing and fill passes visit the same source. Insert only once per attach.
         if (std::find(sources.begin(), sources.end(), element) == sources.end()) {
-            wanted = runtime->pause_active_rows.load(std::memory_order_relaxed);
+            const auto ordered = ordered_pause_rows(*runtime);
+            wanted = ordered.count;
+            for (std::size_t i = 0; i < wanted; ++i)
+                ids[i] = runtime->pause_rows[ordered.indices[i]].id;
             if (wanted != 0u) {
                 const auto next = runtime->pause_source_next.load(std::memory_order_relaxed);
                 sources[next % sources.size()] = element;
@@ -16845,12 +16973,14 @@ extern "C" void VISE_CALL game_ui_pause_parse_array(
     }
     PauseInsertCall insert{};
     insert.runtime = runtime;
+    insert.source = element;
     insert.settings = probe.settings;
+    insert.ids = ids;
     insert.wanted = wanted;
     const auto insert_report = invoke_guarded(pause_insert_thunk, &insert);
-    if (insert_report.faulted) {
+    if (insert_report.faulted || insert.failed) {
         runtime->pause_ready.store(false, std::memory_order_release);
-        report(*runtime, "game ui pause rows: parser insertion faulted; pause rows are off "
+        report(*runtime, "game ui pause rows: parser insertion or identity validation failed; pause rows are off "
                          "until the game restarts");
         original(parser, element, destination);
         return;
@@ -16880,10 +17010,9 @@ extern "C" void VISE_CALL game_ui_pause_attach(
         std::lock_guard<std::mutex> guard(runtime->pause_mutex);
         runtime->pause_sources.fill(nullptr);
         runtime->pause_source_next.store(0u, std::memory_order_release);
-        for (const auto& row : runtime->pause_rows) {
-            if (row.active && walk.label_count < walk.labels.size())
-                walk.labels[walk.label_count++] = row.label;
-        }
+        const auto ordered = ordered_pause_rows(*runtime);
+        for (std::size_t i = 0; i < ordered.count; ++i)
+            walk.labels[walk.label_count++] = runtime->pause_rows[ordered.indices[i]].label;
     }
     if (walk.label_count == 0u) {
         original(node, root, first);
@@ -16921,6 +17050,17 @@ extern "C" void VISE_CALL game_ui_pause_attach(
     original(node, root, first);
 }
 
+struct PauseLoseFocusCall {
+    void (*function)(void*, uint8_t);
+    void* widget;
+};
+
+void pause_lose_focus_thunk(void* user) noexcept
+{
+    const auto& call = *static_cast<PauseLoseFocusCall*>(user);
+    call.function(call.widget, 0u);
+}
+
 extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexcept
 {
     const auto original = reinterpret_cast<void (*)(void*, void*)>(
@@ -16936,16 +17076,41 @@ extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexce
         const auto base_addr = static_cast<uintptr_t>(runtime->image_base);
         const auto offset = (vtable_addr >= base_addr) ? (vtable_addr - base_addr) : ~uintptr_t{0};
         if (offset == pause_focus_gained_rva || offset == pause_focus_lost_rva) {
-            std::lock_guard<std::mutex> guard(runtime->pause_mutex);
-            for (std::size_t i = 0; i < runtime->pause_rows.size(); ++i) {
-                if (!runtime->pause_rows[i].active ||
-                    runtime->pause_rows[i].widget != widget)
-                    continue;
-                if (offset == pause_focus_gained_rva)
-                    runtime->pause_focused = static_cast<int32_t>(i);
-                else if (runtime->pause_focused == static_cast<int32_t>(i))
+            void* stale_widget = nullptr;
+            {
+                std::lock_guard<std::mutex> guard(runtime->pause_mutex);
+                const bool known = std::find(runtime->pause_widgets.begin(),
+                                             runtime->pause_widgets.end(), widget) !=
+                                   runtime->pause_widgets.end();
+                int32_t target = -1;
+                for (std::size_t i = 0; i < runtime->pause_rows.size(); ++i) {
+                    if (!runtime->pause_rows[i].active ||
+                        runtime->pause_rows[i].widget != widget)
+                        continue;
+                    target = static_cast<int32_t>(i);
+                    break;
+                }
+                if (offset == pause_focus_gained_rva && (known || target >= 0)) {
+                    const int32_t old = runtime->pause_focused;
+                    if (old >= 0 && static_cast<std::size_t>(old) < runtime->pause_rows.size() &&
+                        old != target) {
+                        const auto& previous = runtime->pause_rows[static_cast<std::size_t>(old)];
+                        if (previous.active && !previous.custom_page_active &&
+                            previous.widget &&
+                            std::find(runtime->pause_widgets.begin(), runtime->pause_widgets.end(),
+                                      previous.widget) != runtime->pause_widgets.end())
+                            stale_widget = previous.widget;
+                    }
+                    runtime->pause_focused = target;
+                } else if (offset == pause_focus_lost_rva && target >= 0 &&
+                           runtime->pause_focused == target) {
                     runtime->pause_focused = -1;
-                break;
+                }
+            }
+            if (stale_widget && runtime->game.pause_lose_focus) {
+                PauseLoseFocusCall call{runtime->game.pause_lose_focus, stale_widget};
+                if (invoke_guarded(pause_lose_focus_thunk, &call).faulted)
+                    report(*runtime, "pause focus repair faulted; stale highlight may remain");
             }
         }
     }
@@ -17790,6 +17955,13 @@ bool init_game_ui(
         fill_pause_symbols(image_base, runtime.game);
         if (!is_panel_ok)
             runtime.game.pause_is_panel = nullptr;
+        uint32_t focus_verified = 0u, focus_missing = 0u;
+        if (verify_symbols(pause_lose_focus_symbol, 1u, image_base, image_size,
+                           focus_verified, focus_missing))
+            runtime.game.pause_lose_focus = reinterpret_cast<void (*)(void*, uint8_t)>(
+                static_cast<uintptr_t>(image_base + 0x230B540u));
+        else
+            report(runtime, "pause focus repair unavailable: game function did not match");
         runtime.pause_symbols_ok = true;
     }
 
