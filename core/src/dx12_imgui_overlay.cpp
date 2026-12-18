@@ -983,6 +983,44 @@ void VISE_CALL public_measure_text_px(void*, vise_str_view_t text, float size_px
         *out_height = h;
 }
 
+void VISE_CALL public_draw_rect_gradient(void*, float x, float y, float w, float h,
+                                         float r0, float g0, float b0, float a0,
+                                         float r1, float g1, float b1, float a1,
+                                         int32_t direction)
+{
+    if (ImGui::GetCurrentContext() == nullptr ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+        w <= 0.0f || h <= 0.0f) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    if (dl == nullptr)
+        return;
+    const ImU32 c0 = ImGui::ColorConvertFloat4ToU32(ImVec4(r0, g0, b0, a0));
+    const ImU32 c1 = ImGui::ColorConvertFloat4ToU32(ImVec4(r1, g1, b1, a1));
+    const ImVec2 p_min(x, y);
+    const ImVec2 p_max(x + w, y + h);
+    if (direction == VISE_GRADIENT_VERTICAL) {
+        dl->AddRectFilledMultiColor(p_min, p_max, c0, c0, c1, c1);
+    } else {
+        dl->AddRectFilledMultiColor(p_min, p_max, c0, c1, c1, c0);
+    }
+}
+
+int32_t VISE_CALL public_update_canvas(void* ctx, uint32_t canvas_id,
+                                       const uint8_t* rgba, std::size_t byte_len,
+                                       uint32_t stride_bytes)
+{
+    return static_cast<int32_t>(bridge_update_canvas(ctx, canvas_id, rgba, byte_len, stride_bytes));
+}
+
+int32_t VISE_CALL public_draw_canvas(void* ctx, uint32_t canvas_id,
+                                     float x, float y, float w, float h,
+                                     float r, float g, float b, float a)
+{
+    return static_cast<int32_t>(bridge_draw_canvas(ctx, canvas_id, x, y, w, h, r, g, b, a));
+}
+
 #else
 
 int VISE_CALL bridge_begin_window(void*, const char*, float, float, float, float, uint32_t) { return 0; }
@@ -1054,6 +1092,21 @@ void VISE_CALL public_measure_text_px(void*, vise_str_view_t, float, int32_t,
         *out_height = 0.0f;
 }
 
+void VISE_CALL public_draw_rect_gradient(void*, float, float, float, float,
+                                         float, float, float, float,
+                                         float, float, float, float, int32_t) {}
+
+int32_t VISE_CALL public_update_canvas(void*, uint32_t, const uint8_t*, std::size_t, uint32_t)
+{
+    return 0;
+}
+
+int32_t VISE_CALL public_draw_canvas(void*, uint32_t, float, float, float, float,
+                                     float, float, float, float)
+{
+    return 0;
+}
+
 #endif // VISE_HAS_IMGUI_OVERLAY
 
 } // namespace
@@ -1112,6 +1165,13 @@ vise_draw_api_v1 make_public_overlay_draw_api(const Dx12ImGuiOverlay* overlay) n
     api.measure_text = &public_measure_text;
     api.draw_text_px = &public_draw_text_px;
     api.measure_text_px = &public_measure_text_px;
+    api.draw_rect_gradient = &public_draw_rect_gradient;
+    api.push_clip_rect = &bridge_push_clip_rect;
+    api.pop_clip_rect = &bridge_pop_clip_rect;
+    api.create_canvas = &bridge_create_canvas;
+    api.update_canvas = &public_update_canvas;
+    api.draw_canvas = &public_draw_canvas;
+    api.destroy_canvas = &bridge_destroy_canvas;
     return api;
 }
 
@@ -1147,6 +1207,19 @@ HRESULT Dx12ImGuiOverlay::install(bool prefer_warp) noexcept
 #else
     ScopedInternalGuard internal_guard(g_in_overlay_internal);
 
+    // Do not call CreateDXGIFactory / D3D12CreateDevice / CreateSwapChain while
+    // frame generation is in play. That dummy swap chain is either tracked by
+    // sl.interposer.dll or it hands back the shared dxgi.dll vtable, and
+    // patching that vtable is what makes DLSS-G / FSR FG refuse to enable.
+    const FrameGenInstallDecision decision =
+        decide_frame_gen_install(effective_frame_gen_signals());
+    if (decision == FrameGenInstallDecision::skip_shared_vtable)
+        return frame_gen_skip_hr();
+
+    // probe_dx12_vtables and the temp device below each call D3D12CreateDevice.
+    // The live installer in core_dll waits until the first script tick plus the
+    // settle window before it gets here. Calling this during VODKA boot
+    // deadlocks nvwgf2umx against PipelineMake.
     const Dx12VtableDiscovery disc = probe_dx12_vtables(prefer_warp);
     if (FAILED(disc.hr)) {
         last_hr_.store(disc.hr, std::memory_order_relaxed);
@@ -1186,6 +1259,16 @@ HRESULT Dx12ImGuiOverlay::install_for(IDXGISwapChain3* swap_chain,
     }
 
     ScopedInternalGuard internal_guard(g_in_overlay_internal);
+
+    // A missing queue is filled from a temporary device. That device's queue
+    // vtable is the shared d3d12.dll one (or sl.interposer.dll's). Do not
+    // create it while frame generation safe mode is in effect.
+    if (command_queue == nullptr) {
+        const FrameGenInstallDecision decision =
+            decide_frame_gen_install(effective_frame_gen_signals());
+        if (decision == FrameGenInstallDecision::skip_shared_vtable)
+            return frame_gen_skip_hr();
+    }
 
     ScopedTempDx12 temp_dx12;
     ID3D12CommandQueue* queue_to_hook = command_queue;
@@ -1233,10 +1316,41 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
         return E_UNEXPECTED;
     }
 
+    // Per-slot gate. The raw dxgi.dll swap-chain vtable and the raw d3d12.dll
+    // command-queue vtable stay untouched while frame generation is in play.
+    // A Streamline / ReShade / other private target may still be patched.
+    const FrameGenSignals fg_signals = effective_frame_gen_signals();
+    const FrameGenCompatMode fg_mode = fg_signals.mode;
+    const FrameGenInstallDecision fg_decision = decide_frame_gen_install(fg_signals);
+    const bool remember_shared = fg_mode == FrameGenCompatMode::automatic &&
+                                 !fg_signals.in_process_overlay_required &&
+                                 fg_decision == FrameGenInstallDecision::hook_shared_vtable;
+    const Dx12CodeModule swap_image = classify_dx12_code_module(swap_vtable);
+    const Dx12CodeModule queue_image = classify_dx12_code_module(queue_vtable);
+    void* const present1_fn = swap_vtable[present1_vtable_slot];
+    void* const resize1_fn = swap_vtable[resize_buffers1_vtable_slot];
+    const bool patch_present = frame_gen_may_patch_slot(
+        fg_decision, FrameGenSlotId::present, classify_dx12_code_module(live.swapchain_present),
+        swap_image);
+    const bool patch_present1 = frame_gen_may_patch_slot(
+        fg_decision, FrameGenSlotId::present1, classify_dx12_code_module(present1_fn), swap_image);
+    const bool patch_resize = frame_gen_may_patch_slot(
+        fg_decision, FrameGenSlotId::resize,
+        classify_dx12_code_module(live.swapchain_resize_buffers), swap_image);
+    const bool patch_resize1 = frame_gen_may_patch_slot(
+        fg_decision, FrameGenSlotId::resize1, classify_dx12_code_module(resize1_fn), swap_image);
+    const bool patch_execute = frame_gen_may_patch_slot(
+        fg_decision, FrameGenSlotId::execute,
+        classify_dx12_code_module(live.command_queue_execute_lists), queue_image);
+    if (!patch_present) {
+        return frame_gen_skip_hr();
+    }
+
     pinned_swapchain_module_ = pin_module_for_address(swap_vtable);
     pinned_queue_module_ = pin_module_for_address(queue_vtable);
     note_streamline_present_slot(live.swapchain_present);
 
+    bool published_shared = false;
     void* orig_present = nullptr;
     if (!present_hook_.install(swap_chain,
                                present_vtable_slot,
@@ -1251,74 +1365,101 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
         return E_FAIL;
     }
     g_orig_present = reinterpret_cast<PresentFn>(orig_present);
+    if (remember_shared &&
+        publish_frame_gen_shared_slot(frame_gen_slot_present, &swap_vtable[present_vtable_slot],
+                                      orig_present))
+        published_shared = true;
 
-    void* orig_resize = nullptr;
-    if (!resize_buffers_hook_.install(swap_chain,
-                                      resize_buffers_vtable_slot,
-                                      reinterpret_cast<void*>(&detour_resize_buffers),
-                                      &orig_resize, live.swapchain_resize_buffers)) {
-        present_hook_.uninstall();
-        release_pinned_modules();
-        last_hr_.store(E_FAIL, std::memory_order_relaxed);
-        return E_FAIL;
+    g_orig_resize_buffers = nullptr;
+    if (patch_resize) {
+        void* orig_resize = nullptr;
+        if (!resize_buffers_hook_.install(swap_chain,
+                                          resize_buffers_vtable_slot,
+                                          reinterpret_cast<void*>(&detour_resize_buffers),
+                                          &orig_resize, live.swapchain_resize_buffers)) {
+            present_hook_.uninstall();
+            g_orig_present = nullptr;
+            release_pinned_modules();
+            last_hr_.store(E_FAIL, std::memory_order_relaxed);
+            return E_FAIL;
+        }
+        g_orig_resize_buffers = reinterpret_cast<ResizeBuffersFn>(orig_resize);
+        if (remember_shared &&
+            publish_frame_gen_shared_slot(frame_gen_slot_resize, &swap_vtable[resize_buffers_vtable_slot],
+                                          orig_resize))
+            published_shared = true;
     }
-    g_orig_resize_buffers = reinterpret_cast<ResizeBuffersFn>(orig_resize);
 
     // Optional IDXGISwapChain1::Present1 (slot 22) and IDXGISwapChain3::ResizeBuffers1 (slot 39)
     // hooks for runners and wrappers (e.g. ReShade 6.8+ / RenoDX) that present or resize via the
     // extended swapchain methods instead of Present / ResizeBuffers.
     g_orig_present1 = nullptr;
-    if (void* const present1_slot = swap_vtable[present1_vtable_slot];
-        present1_slot != nullptr &&
-        present1_slot != live.swapchain_present &&
-        present1_slot != reinterpret_cast<void*>(&detour_present) &&
-        present1_slot != reinterpret_cast<void*>(&detour_present1)) {
+    if (patch_present1 &&
+        present1_fn != nullptr &&
+        present1_fn != live.swapchain_present &&
+        present1_fn != reinterpret_cast<void*>(&detour_present) &&
+        present1_fn != reinterpret_cast<void*>(&detour_present1)) {
         void* orig_present1 = nullptr;
         if (present1_hook_.install(swap_chain,
                                    present1_vtable_slot,
                                    reinterpret_cast<void*>(&detour_present1),
-                                   &orig_present1, present1_slot)) {
+                                   &orig_present1, present1_fn)) {
             g_orig_present1 = reinterpret_cast<Present1Fn>(orig_present1);
+            if (remember_shared &&
+                publish_frame_gen_shared_slot(frame_gen_slot_present1,
+                                              &swap_vtable[present1_vtable_slot], orig_present1))
+                published_shared = true;
         }
     }
 
     g_orig_resize_buffers1 = nullptr;
-    if (void* const resize1_slot = swap_vtable[resize_buffers1_vtable_slot];
-        resize1_slot != nullptr &&
-        resize1_slot != live.swapchain_resize_buffers &&
-        resize1_slot != reinterpret_cast<void*>(&detour_resize_buffers) &&
-        resize1_slot != reinterpret_cast<void*>(&detour_resize_buffers1)) {
+    if (patch_resize1 &&
+        resize1_fn != nullptr &&
+        resize1_fn != live.swapchain_resize_buffers &&
+        resize1_fn != reinterpret_cast<void*>(&detour_resize_buffers) &&
+        resize1_fn != reinterpret_cast<void*>(&detour_resize_buffers1)) {
         void* orig_resize1 = nullptr;
         if (resize_buffers1_hook_.install(swap_chain,
                                           resize_buffers1_vtable_slot,
                                           reinterpret_cast<void*>(&detour_resize_buffers1),
-                                          &orig_resize1, resize1_slot)) {
+                                          &orig_resize1, resize1_fn)) {
             g_orig_resize_buffers1 = reinterpret_cast<ResizeBuffers1Fn>(orig_resize1);
+            if (remember_shared &&
+                publish_frame_gen_shared_slot(frame_gen_slot_resize1,
+                                              &swap_vtable[resize_buffers1_vtable_slot], orig_resize1))
+                published_shared = true;
         }
     }
 
-    void* orig_exec = nullptr;
-    if (!execute_lists_hook_.install(queue_to_hook,
-                                     execute_lists_vtable_slot,
-                                     reinterpret_cast<void*>(&detour_execute_command_lists),
-                                     &orig_exec, live.command_queue_execute_lists) ||
-        orig_exec == nullptr ||
-        orig_exec == reinterpret_cast<void*>(&detour_execute_command_lists)) {
-        execute_lists_hook_.uninstall();
-        g_orig_execute_lists = nullptr;
-        g_orig_present = nullptr;
-        g_orig_present1 = nullptr;
-        g_orig_resize_buffers = nullptr;
-        g_orig_resize_buffers1 = nullptr;
-        resize_buffers1_hook_.uninstall();
-        present1_hook_.uninstall();
-        resize_buffers_hook_.uninstall();
-        present_hook_.uninstall();
-        release_pinned_modules();
-        last_hr_.store(E_FAIL, std::memory_order_relaxed);
-        return E_FAIL;
+    g_orig_execute_lists = nullptr;
+    if (patch_execute) {
+        void* orig_exec = nullptr;
+        if (!execute_lists_hook_.install(queue_to_hook,
+                                         execute_lists_vtable_slot,
+                                         reinterpret_cast<void*>(&detour_execute_command_lists),
+                                         &orig_exec, live.command_queue_execute_lists) ||
+            orig_exec == nullptr ||
+            orig_exec == reinterpret_cast<void*>(&detour_execute_command_lists)) {
+            execute_lists_hook_.uninstall();
+            g_orig_execute_lists = nullptr;
+            g_orig_present = nullptr;
+            g_orig_present1 = nullptr;
+            g_orig_resize_buffers = nullptr;
+            g_orig_resize_buffers1 = nullptr;
+            resize_buffers1_hook_.uninstall();
+            present1_hook_.uninstall();
+            resize_buffers_hook_.uninstall();
+            present_hook_.uninstall();
+            release_pinned_modules();
+            last_hr_.store(E_FAIL, std::memory_order_relaxed);
+            return E_FAIL;
+        }
+        g_orig_execute_lists = reinterpret_cast<ExecuteCommandListsFn>(orig_exec);
+        if (remember_shared &&
+            publish_frame_gen_shared_slot(frame_gen_slot_execute, &queue_vtable[execute_lists_vtable_slot],
+                                          orig_exec))
+            published_shared = true;
     }
-    g_orig_execute_lists = reinterpret_cast<ExecuteCommandListsFn>(orig_exec);
 
     target_swap_chain_ = probe ? nullptr : swap_chain;
     target_command_queue_ = command_queue;
@@ -1349,6 +1490,17 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     g_overlay_resizing = false;
     g_active_overlay = this;
     installed_.store(true, std::memory_order_release);
+    // automatic may have hooked the shared vtables before a frame-generation
+    // DLL existed. The watch puts the real functions back if one shows up.
+    // `off` does not watch: that mode keeps the hook and leaves FG disabled.
+    if (remember_shared &&
+        (published_shared ||
+         classify_dx12_code_module(reinterpret_cast<const void*>(g_orig_present)) ==
+             Dx12CodeModule::dxgi ||
+         (g_orig_execute_lists != nullptr &&
+          classify_dx12_code_module(reinterpret_cast<const void*>(g_orig_execute_lists)) ==
+              Dx12CodeModule::d3d12)))
+        start_frame_gen_release_watch();
     return S_OK;
 }
 
@@ -1479,6 +1631,10 @@ void Dx12ImGuiOverlay::set_config(const Config& config) noexcept
     use_default_window_.store(config.use_default_window, std::memory_order_relaxed);
     primary_toggle_vk_.store(config.enable_insert_toggle ? VK_INSERT : 0u, std::memory_order_relaxed);
     secondary_toggle_vk_.store(config.enable_f2_toggle ? VK_F2 : 0u, std::memory_order_relaxed);
+    frame_gen_mode_cfg_.store(static_cast<std::uint8_t>(config.frame_gen_compat),
+                              std::memory_order_relaxed);
+    in_process_overlay_required_.store(config.in_process_overlay_required,
+                                       std::memory_order_relaxed);
 }
 
 Dx12ImGuiOverlay::Config Dx12ImGuiOverlay::config() const noexcept
@@ -1488,7 +1644,35 @@ Dx12ImGuiOverlay::Config Dx12ImGuiOverlay::config() const noexcept
     out.enable_insert_toggle = (primary_toggle_vk_.load(std::memory_order_relaxed) != 0u);
     out.enable_f2_toggle = (secondary_toggle_vk_.load(std::memory_order_relaxed) != 0u);
     out.use_default_window = use_default_window_.load(std::memory_order_relaxed);
+    out.frame_gen_compat = static_cast<FrameGenCompatMode>(
+        frame_gen_mode_cfg_.load(std::memory_order_relaxed));
+    out.in_process_overlay_required =
+        in_process_overlay_required_.load(std::memory_order_relaxed);
     return out;
+}
+
+FrameGenSignals Dx12ImGuiOverlay::effective_frame_gen_signals() const noexcept
+{
+    FrameGenSignals signals = query_frame_gen_signals(effective_frame_gen_mode());
+    signals.in_process_overlay_required =
+        in_process_overlay_required_.load(std::memory_order_relaxed);
+    return signals;
+}
+
+FrameGenCompatMode Dx12ImGuiOverlay::effective_frame_gen_mode() const noexcept
+{
+    const auto fallback = static_cast<FrameGenCompatMode>(
+        frame_gen_mode_cfg_.load(std::memory_order_relaxed));
+    return resolve_frame_gen_mode(fallback);
+}
+
+HRESULT Dx12ImGuiOverlay::frame_gen_skip_hr() noexcept
+{
+    note_frame_gen_install_skipped();
+    OutputDebugStringA(frame_gen_safe_skip_message());
+    OutputDebugStringA("\n");
+    last_hr_.store(static_cast<HRESULT>(frame_gen_safe_skip_hr), std::memory_order_relaxed);
+    return static_cast<HRESULT>(frame_gen_safe_skip_hr);
 }
 
 void Dx12ImGuiOverlay::set_asset_root(const std::filesystem::path& root)

@@ -381,8 +381,13 @@ struct PauseSettingsFake {
     int pause_attach_calls = 0;
     int pause_send_calls = 0;
     int pause_route_calls = 0;
-    int pause_focus_repairs = 0;
-    void* pause_repaired_widget = nullptr;
+    bool pause_visible = true;
+    bool close_on_route = false;
+    void* focus_widget = nullptr;
+    void* focus_message = nullptr;
+    void* nested_focus_widget = nullptr;
+    void* nested_focus_message = nullptr;
+    std::array<void*, 8> pause_copy_sources{};
     int settings_count_calls = 0;
     int settings_maker_calls = 0;
     int settings_refresh_calls = 0;
@@ -402,22 +407,28 @@ void* fake_pause_copy_element(void* source)
     if (g_ps.pause_copies >= static_cast<int>(g_ps.pause_copies_storage.size()))
         return nullptr;
     const auto index = static_cast<std::size_t>(g_ps.pause_copies++);
+    g_ps.pause_copy_sources[index] = source;
     auto* const copy = g_ps.pause_copies_storage[index].data();
-    auto* const name_copy = g_ps.pause_copy_name_nodes[index].data();
     void* name_node = nullptr;
     std::memcpy(&name_node, static_cast<uint8_t*>(source) + 0x48u, sizeof(name_node));
-    std::memcpy(copy, source, 0x68u);
-    std::memcpy(name_copy, name_node, 0x68u);
-    void* name_data = nullptr;
-    uint32_t size = 0u;
-    std::memcpy(&name_data, static_cast<uint8_t*>(name_node) + 0x50u, sizeof(name_data));
-    std::memcpy(&size, static_cast<uint8_t*>(name_node) + 0x58u, sizeof(size));
-    if (size > g_ps.pause_copy_names[index].size())
-        return nullptr;
-    std::memcpy(g_ps.pause_copy_names[index].data(), name_data, size);
-    void* copied_data = g_ps.pause_copy_names[index].data();
-    std::memcpy(name_copy + 0x50u, &copied_data, sizeof(copied_data));
-    std::memcpy(copy + 0x48u, &name_copy, sizeof(name_copy));
+    const char* tag = nullptr;
+    if (name_node)
+        std::memcpy(&tag, name_node, sizeof(tag));
+    if (tag && std::strcmp(tag, "Name") == 0) {
+        auto* const name_copy = g_ps.pause_copy_name_nodes[index].data();
+        std::memcpy(copy, source, 0x68u);
+        std::memcpy(name_copy, name_node, 0x68u);
+        void* name_data = nullptr;
+        uint32_t size = 0u;
+        std::memcpy(&name_data, static_cast<uint8_t*>(name_node) + 0x50u, sizeof(name_data));
+        std::memcpy(&size, static_cast<uint8_t*>(name_node) + 0x58u, sizeof(size));
+        if (name_data && size <= g_ps.pause_copy_names[index].size()) {
+            std::memcpy(g_ps.pause_copy_names[index].data(), name_data, size);
+            void* copied_data = g_ps.pause_copy_names[index].data();
+            std::memcpy(name_copy + 0x50u, &copied_data, sizeof(copied_data));
+            std::memcpy(copy + 0x48u, &name_copy, sizeof(name_copy));
+        }
+    }
     return copy;
 }
 
@@ -439,17 +450,23 @@ void fake_pause_attach(void*, void*, uint8_t)
 void fake_pause_send(void*, void*)
 {
     ++g_ps.pause_send_calls;
-}
-
-void fake_pause_lose_focus(void* widget, uint8_t)
-{
-    ++g_ps.pause_focus_repairs;
-    g_ps.pause_repaired_widget = widget;
+    if (g_ps.nested_focus_widget) {
+        void* const widget = g_ps.nested_focus_widget;
+        g_ps.nested_focus_widget = nullptr;
+        game_ui_pause_send(widget, g_ps.nested_focus_message);
+    }
 }
 
 int fake_pause_route(void*, void*)
 {
     ++g_ps.pause_route_calls;
+    if (g_ps.focus_widget) {
+        void* const widget = g_ps.focus_widget;
+        g_ps.focus_widget = nullptr;
+        game_ui_pause_send(widget, g_ps.focus_message);
+    }
+    if (g_ps.close_on_route)
+        g_ps.pause_visible = false;
     return 7;
 }
 
@@ -983,6 +1000,42 @@ bool test_prompt()
     CHECK(api->prompt_hide(api->ctx, id) == VISE_OK);
     CHECK(g_prompts.deletes == 1);
     CHECK(api->prompt_pressed(api->ctx, id, &pressed) == VISE_ERR_NOT_FOUND);
+    return true;
+}
+
+bool test_prompt_action_and_picture_source()
+{
+    reset_fake();
+    NativeRegistry registry;
+    CHECK(register_fake_prompt_natives(registry));
+    CHECK(registry.register_native(gameui_prompt_is_valid_hash,
+        [](void*, NativeCallContext& call) noexcept -> vise_status_t {
+            call.set_return_i32(fake_prompt_live(call.arg_i32(0)) ? 1 : 0); return VISE_OK;
+        }) == VISE_OK);
+    GameUiRuntime runtime{}; configure_runtime(runtime, &registry);
+    const auto* api = make_game_ui_api(runtime);
+    uint32_t id = 0;
+    CHECK(api->prompt_show_for && api->prompt_shown && api->picture_key && api->picture_source);
+    CHECK(api->prompt_show_for(api->ctx, "Other button", 0x12345678, &id) == VISE_OK);
+    CHECK(id == 42 && g_last_action == 0x12345678 && g_fake.prompt_text == "Other button");
+    int32_t shown = 0;
+    CHECK(api->prompt_shown(api->ctx, id, &shown) == VISE_OK && shown == 1);
+    CHECK(api->prompt_shown(api->ctx, 0, &shown) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_show_for(api->ctx, "bad action", 0, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_show_for(api->ctx, nullptr, 1, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->prompt_show_for(api->ctx, "missing output", 1, nullptr) == VISE_ERR_INVALID_ARG);
+    g_fake.script_ok = false;
+    CHECK(api->prompt_show_for(api->ctx, "off thread", 1, &id) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->prompt_shown(api->ctx, 42, &shown) == VISE_ERR_UNAVAILABLE && shown == 0);
+    g_fake.script_ok = true;
+    const uint64_t key = api->picture_key(api->ctx, "Custom");
+    CHECK(key != 0 && key == api->picture_key(api->ctx, "custom"));
+    char path[32]{};
+    CHECK(api->picture_source(api->ctx, key, path, sizeof(path)) == VISE_ERR_NOT_SUPPORTED);
+    runtime.pictures[0].key = key; runtime.pictures[0].path = "picture.png";
+    CHECK(api->picture_source(api->ctx, key, path, sizeof(path)) == VISE_OK && std::strcmp(path, "picture.png") == 0);
+    CHECK(api->picture_source(api->ctx, key, path, 1) == VISE_ERR_INVALID_ARG && path[0] == 0);
+    CHECK(api->picture_source(api->ctx, key, nullptr, 0) == VISE_ERR_INVALID_ARG);
     return true;
 }
 
@@ -2247,6 +2300,114 @@ private:
     uint8_t* base_ = nullptr;
 };
 
+bool test_lmb_symbol_verification()
+{
+    using namespace vise::core;
+    TestImage image;
+    CHECK(image.base() != 0u);
+    struct Prologue {
+        uint32_t rva;
+        std::vector<uint8_t> bytes;
+    };
+    const std::array<Prologue, 13> prologues = {{
+        {0x37580D0u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78}},
+        {0x53D54B0u, {0x48, 0x8B, 0x05, 0x41, 0xF9, 0xA4, 0x04, 0xC3}},
+        {0x23598B0u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x50}},
+        {0x2358900u, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20}},
+        {0x2359A50u, {0x48, 0x83, 0xEC, 0x28, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x45, 0x31, 0xC9}},
+        {0x2358620u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38}},
+        {0x239E0A0u, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF, 0x48, 0x8B, 0x89, 0x20, 0x02, 0x00, 0x00}},
+        {0x23A1050u, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x01, 0x48, 0x89, 0xCE, 0x48, 0x85, 0xC0}},
+        {0x22BE480u, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8D, 0x74, 0x24, 0x20, 0x89, 0xD3}},
+        {0x239E120u, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x85, 0xD2, 0x74, 0x0B, 0x48, 0x89, 0xD0}},
+        {0x23A7A20u, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x07, 0x00, 0x00}},
+        {0x23A39C0u, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x41, 0x40}},
+        {0x23A36D0u, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x41, 0x40}},
+    }};
+    for (const auto& spec : prologues)
+        CHECK(image.write(spec.rva, spec.bytes.data(), spec.bytes.size()));
+    struct PointerCheck { uint32_t rva; uint32_t value; };
+    constexpr std::array<PointerCheck, 5> checks = {{
+        {0x61CAE80u, 0x239F170u}, {0x61CAEB8u, 0x23A39C0u},
+        {0x61CAEC0u, 0x23A36D0u}, {0x61A2C90u, 0x22B8540u},
+        {0x61A38E0u, 0x22B9440u},
+    }};
+    for (const auto& check : checks) {
+        const uint64_t value = image.base() + check.value;
+        CHECK(image.write(check.rva, &value, sizeof(value)));
+    }
+    const auto initialize = [&](GameUiRuntime& runtime) {
+        uint32_t verified = 0u;
+        uint32_t missing = 0u;
+        return init_game_ui(runtime, image.base(), static_cast<uint32_t>(TestImage::size),
+                            "1.0.2.1", {}, nullptr, &fake_thread_ready,
+                            &fake_script_ready, nullptr, nullptr, verified, missing);
+    };
+    GameUiRuntime runtime;
+    CHECK(initialize(runtime));
+    CHECK(runtime.page_symbols_ok && runtime.status_page_verified == 6u);
+    CHECK(runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+    game_ui_shutdown(runtime);
+    const auto relay_for = [&](const Prologue& spec, uint32_t relay_rva) {
+        const auto length = spec.bytes.size();
+        std::array<uint8_t, 19> entry{};
+        entry.fill(0xCCu);
+        entry[0] = 0xE9u;
+        const auto displacement = static_cast<int32_t>(static_cast<int64_t>(relay_rva) -
+                                                      static_cast<int64_t>(spec.rva + 5u));
+        std::memcpy(entry.data() + 1u, &displacement, sizeof(displacement));
+        std::array<uint8_t, 47> relay{};
+        constexpr std::array<uint8_t, 6> jump = {0xFFu, 0x25u, 0u, 0u, 0u, 0u};
+        std::copy(jump.begin(), jump.end(), relay.begin());
+        const uint64_t target = image.base() + 0x07000300u;
+        std::memcpy(relay.data() + 6u, &target, sizeof(target));
+        std::copy(spec.bytes.begin(), spec.bytes.end(), relay.begin() + 14);
+        std::copy(jump.begin(), jump.end(), relay.begin() + 14 +
+                    static_cast<std::ptrdiff_t>(length));
+        const uint64_t resume = image.base() + spec.rva + length;
+        std::memcpy(relay.data() + 20u + length, &resume, sizeof(resume));
+        const uint8_t ret = 0xC3u;
+        return image.write(0x07000300u, &ret, 1u) &&
+               image.write(relay_rva, relay.data(), 28u + length) &&
+               image.write(spec.rva, entry.data(), length);
+    };
+    CHECK(relay_for(prologues[0], 0x07000000u));
+    CHECK(relay_for(prologues[10], 0x07000100u));
+    CHECK(initialize(runtime));
+    CHECK(runtime.page_symbols_ok && runtime.status_page_verified == 6u);
+    CHECK(runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+    game_ui_shutdown(runtime);
+    // The relay copy must retain every stock byte.
+    const uint8_t corrupt = 0u;
+    CHECK(image.write(0x0700000Eu, &corrupt, 1u));
+    CHECK(initialize(runtime));
+    CHECK(!runtime.page_symbols_ok && runtime.status_page_verified == 5u);
+    CHECK(runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+    game_ui_shutdown(runtime);
+    CHECK(relay_for(prologues[0], 0x07000000u));
+    // A JumpHook-looking E9 at settings remains a mismatch.
+    CHECK(image.write(0x023A7A25u, prologues[10].bytes.data() + 5u,
+                       prologues[10].bytes.size() - 5u));
+    CHECK(initialize(runtime));
+    CHECK(runtime.page_symbols_ok && runtime.status_page_verified == 6u);
+    CHECK(!runtime.settings_symbols_ok && runtime.status_settings_verified == 6u);
+    game_ui_shutdown(runtime);
+    CHECK(relay_for(prologues[10], 0x07000100u));
+    // Even a valid relay at page.button_event is outside the two-site allowlist.
+    CHECK(relay_for(prologues[5], 0x07000200u));
+    CHECK(initialize(runtime));
+    CHECK(!runtime.page_symbols_ok && runtime.status_page_verified == 5u);
+    CHECK(runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+    game_ui_shutdown(runtime);
+    // Relay acceptance does not bypass the existing settings data checks.
+    const uint64_t bad_pointer = 0u;
+    CHECK(image.write(0x61CAE80u, &bad_pointer, sizeof(bad_pointer)));
+    (void)initialize(runtime);
+    CHECK(!runtime.settings_symbols_ok && runtime.status_settings_verified == 7u);
+    game_ui_shutdown(runtime);
+    return true;
+}
+
 // The game's side of the live calls: one dictionary and the picture groups. The
 // addresses below are the txd_* and ui_picture_* ones of game_ui.cpp.
 struct LiveSets {
@@ -3466,6 +3627,285 @@ bool test_phone_contacts_item_source_sync()
     return true;
 }
 
+bool test_phone_contacts_callable()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+
+    uint32_t id = 7u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", nullptr, &id) ==
+          VISE_ERR_NOT_SUPPORTED);
+    CHECK(id == 0u);
+    CHECK(api->phone_contact_callable_remove(api->ctx, 1u) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(api->phone_contact_callable_clear(api->ctx) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(api->phone_contact_callable_choose(api->ctx, 1u, 0) == VISE_ERR_NOT_SUPPORTED);
+    vise_gameui_phone_contact_event_v1 missing{};
+    missing.size = static_cast<uint32_t>(sizeof(missing));
+    CHECK(api->phone_contact_callable_poll(api->ctx, 1u, &missing) == VISE_ERR_NOT_SUPPORTED);
+    missing.size = 4u;
+    CHECK(api->phone_contact_callable_poll(api->ctx, 1u, &missing) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_callable_poll(api->ctx, 1u, nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", nullptr, nullptr) ==
+          VISE_ERR_INVALID_ARG);
+
+    runtime.phone_symbols_ok = true;
+    runtime.phone_contact_symbols_ok = true;
+    game_ui_set_phone_ready(runtime, true);
+    game_ui_set_phone_contacts_ready(runtime, true);
+
+    vise_gameui_phone_contact_opts_v1 bad{};
+    bad.size = 4u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", &bad, &id) == VISE_ERR_INVALID_ARG);
+    const char* empty_choice[] = {""};
+    bad.size = static_cast<uint32_t>(sizeof(bad));
+    bad.choices = empty_choice;
+    bad.choice_count = 1u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", &bad, &id) == VISE_ERR_INVALID_ARG);
+    const std::string long_choice(64u, 'a');
+    const char* long_choices[] = {long_choice.c_str()};
+    bad.choices = long_choices;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", &bad, &id) == VISE_ERR_INVALID_ARG);
+    bad.choices = nullptr;
+    bad.choice_count = 1u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", &bad, &id) == VISE_ERR_INVALID_ARG);
+
+    vise_gameui_phone_contact_opts_v1 sized{};
+    sized.size = 0u;
+    sized.choice_count = 99u;
+    sized.arm_call = 0;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Temp", &sized, &id) == VISE_OK);
+    CHECK(id != 0u);
+    CHECK(api->phone_contact_callable_remove(api->ctx, id) == VISE_OK);
+
+    alignas(8) uint8_t contacts[0x98]{};
+    alignas(8) uint8_t contacts_class[0x80]{};
+    alignas(8) uint8_t main_list[0x20]{};
+    alignas(8) uint8_t all_list[0x20]{};
+    alignas(8) uint8_t main_array[0x40]{};
+    alignas(8) uint8_t all_array[0x40]{};
+    alignas(8) uint8_t main_wrapper[0x20]{};
+    alignas(8) uint8_t all_wrapper[0x20]{};
+    alignas(8) uint8_t wrapper_class[0x80]{};
+    alignas(8) uint8_t main_row[0x28]{};
+    alignas(8) uint8_t all_row[0x28]{};
+    alignas(8) uint8_t row_class[0x80]{};
+    const auto store = [](uint8_t* base, std::size_t offset, auto value) {
+        std::memcpy(base + offset, &value, sizeof(value));
+    };
+    const auto read32 = [](const uint8_t* base, std::size_t offset) {
+        uint32_t value = 0u;
+        std::memcpy(&value, base + offset, sizeof(value));
+        return value;
+    };
+    const auto read_ptr = [](const uint8_t* base, std::size_t offset) {
+        uint8_t* value = nullptr;
+        std::memcpy(&value, base + offset, sizeof(value));
+        return value;
+    };
+    const auto fill_list = [&](uint8_t* list, uint8_t* array, uint8_t* wrapper, uint8_t* row) {
+        store(list, 8u, array);
+        store(list, 0x10u, 1u);
+        store(array, 8u, 1u);
+        store(array, 0xCu, 4u);
+        store(array, 0x20u, &wrapper_class[0]);
+        store(array, 0x28u, wrapper);
+        store(wrapper, 0u, &wrapper_class[0]);
+        store(wrapper, 8u, row);
+        store(wrapper, 0x10u, uint64_t{0x56});
+        store(row, 0u, &row_class[0]);
+        store(row, 8u, 42u);
+        store(row, 0xCu, 0x8C36CF96u);
+        store(row, 0x18u, uint64_t{123});
+    };
+    store(contacts, 0u, &contacts_class[0]);
+    store(contacts_class, 0x18u, 0x3EE8D224u);
+    store(contacts, 0x10u, 0xF462DF36u);
+    store(contacts, 0x38u, &main_list[0]);
+    store(contacts, 0x40u, &all_list[0]);
+    store(row_class, 0x18u, 0xAD18E33Au);
+    fill_list(main_list, main_array, main_wrapper, main_row);
+    fill_list(all_list, all_array, all_wrapper, all_row);
+    runtime.phone_contacts_obj.store(reinterpret_cast<uint64_t>(contacts), std::memory_order_release);
+    const uint64_t young = 1u, old = 1u, cards = 1u;
+    runtime.game.phone_young_base = &young;
+    runtime.game.phone_old_base = &old;
+    runtime.game.phone_cards = &cards;
+
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = g_fake.phone_peek_has_event ? 1u : 0u;
+    })};
+    constexpr uint32_t select = 0xB841988Cu;
+    constexpr uint32_t call_hash = 0x6273D2EDu;
+    struct Event {
+        uint32_t type;
+        uint32_t index;
+        uint32_t hash;
+        uint32_t unused;
+        uint64_t extra;
+    };
+    const auto peek = [&](bool has_event, Event& event) {
+        g_fake.phone_peek_has_event = has_event;
+        uint64_t args[]{0xC44A10D7u, reinterpret_cast<uint64_t>(&event)};
+        PeekCell cell{args, args};
+        game_ui_phone_peek_message(&cell, &original);
+        return args[0];
+    };
+    int controller_calls = 0;
+    const auto stock_controller = [&](const Event& event) {
+        const bool live = event.type == select || event.hash == call_hash;
+        if (!live)
+            return false;
+        ++controller_calls;
+        return true;
+    };
+
+    const char* choices[] = {"Answer", "Decline"};
+    vise_gameui_phone_contact_opts_v1 opts{};
+    opts.size = static_cast<uint32_t>(sizeof(opts));
+    opts.subtitle = "Night desk";
+    opts.icon_key = 77u;
+    opts.choices = choices;
+    opts.choice_count = 2u;
+    opts.arm_call = 1;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Diana", &opts, &id) == VISE_OK);
+    const uint32_t diana = id;
+    Event event{};
+    CHECK(peek(false, event) == 0u);
+    CHECK(read32(main_list, 0x10u) == 2u && read32(all_list, 0x10u) == 2u);
+    auto* main_custom = read_ptr(read_ptr(main_array, 0x30u), 8u);
+    auto* all_custom = read_ptr(read_ptr(all_array, 0x30u), 8u);
+    CHECK(main_custom && all_custom);
+    CHECK(read32(main_custom, 8u) == diana && read32(all_custom, 8u) == diana);
+    CHECK(read32(main_custom, 0x10u) == game_ui_text_add("Diana"));
+    CHECK(read32(all_custom, 0x10u) == game_ui_text_add("Diana"));
+    CHECK(read32(main_custom, 0x18u) == 77u && read32(all_custom, 0x18u) == 77u);
+    CHECK(runtime.phone_callable_selected == 0u);
+
+    event = Event{select, 1u, call_hash, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == 0u && event.index == 0u);
+    CHECK(!stock_controller(event) && controller_calls == 0);
+    CHECK(runtime.phone_callable_selected == 0u);
+    CHECK(runtime.phone_call.id == GameUiRuntime::first_phone_call_id);
+    CHECK(runtime.phone_call.state == VISE_GAMEUI_PHONE_CALL_RINGING);
+    CHECK(runtime.phone_call.caller_label_hash == game_ui_text_add("Diana"));
+    CHECK(runtime.phone_call.status_label_hash == game_ui_text_add("Night desk"));
+    CHECK(runtime.phone_call.icon_key == 77u);
+    vise_gameui_phone_contact_event_v1 polled{};
+    polled.size = 0u;
+    CHECK(api->phone_contact_callable_poll(api->ctx, diana, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_CALL);
+    CHECK(polled.contact_id == diana && polled.choice == -1);
+    CHECK(polled.call_id == GameUiRuntime::first_phone_call_id);
+
+    event = Event{select, 3u, call_hash, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == 0u);
+    CHECK(!stock_controller(event) && controller_calls == 0);
+    CHECK(runtime.phone_callable_selected == 0u);
+    CHECK(runtime.phone_call.id == GameUiRuntime::first_phone_call_id);
+    polled = {};
+    polled.size = static_cast<uint32_t>(sizeof(polled));
+    CHECK(api->phone_contact_callable_poll(api->ctx, diana, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_CALL);
+    CHECK(polled.call_id == GameUiRuntime::first_phone_call_id);
+
+    event = Event{select, 0u, call_hash, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == select && event.hash == call_hash);
+    CHECK(stock_controller(event) && controller_calls == 1);
+
+    uint32_t called = 9u;
+    event = Event{select, 1u, diana, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == diana);
+    CHECK(api->phone_contact_poll(api->ctx, diana, &called) == VISE_OK && called == 0u);
+    CHECK(runtime.phone_callable_selected == diana);
+    polled = {};
+    polled.size = static_cast<uint32_t>(sizeof(polled));
+    CHECK(api->phone_contact_callable_poll(api->ctx, diana, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_SELECT);
+    CHECK(polled.call_id == GameUiRuntime::first_phone_call_id);
+    CHECK(runtime.phone_call.id == polled.call_id);
+
+    const int calls_before = controller_calls;
+    event = Event{select, 99u, call_hash, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == 0u);
+    CHECK(!stock_controller(event) && controller_calls == calls_before);
+    polled = {};
+    CHECK(api->phone_contact_callable_poll(api->ctx, diana, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_CALL);
+
+    event = Event{select, 0u, 42u, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == select && event.hash == 42u);
+    CHECK(runtime.phone_callable_selected == 0u);
+
+    CHECK(api->phone_contact_callable_choose(api->ctx, diana, 1) == VISE_OK);
+    CHECK(controller_calls == calls_before);
+    polled = {};
+    CHECK(api->phone_contact_callable_poll(api->ctx, diana, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_CHOICE);
+    CHECK(polled.choice == 1 && polled.call_id == GameUiRuntime::first_phone_call_id);
+    CHECK(api->phone_contact_callable_choose(api->ctx, diana, 8) == VISE_ERR_INVALID_ARG);
+
+    CHECK(api->phone_call_update(api->ctx, runtime.phone_call.id, nullptr, "On the way", 0u, 0u, -1) ==
+          VISE_ERR_UNAVAILABLE);
+    CHECK(runtime.phone_call.status_label_hash == game_ui_text_add("On the way"));
+    CHECK(runtime.phone_call.state == VISE_GAMEUI_PHONE_CALL_RINGING);
+    CHECK(api->phone_call_end(api->ctx, GameUiRuntime::first_phone_call_id) == VISE_OK);
+    CHECK(runtime.phone_call.state == VISE_GAMEUI_PHONE_CALL_ENDED);
+    CHECK(runtime.phone_call.id == 0u);
+
+    const int removed_before = g_fake.phone_removed_calls;
+    CHECK(api->phone_contact_callable_remove(api->ctx, diana) == VISE_OK);
+    CHECK(peek(false, event) == 0u);
+    CHECK(read32(main_list, 0x10u) == 1u && read32(all_list, 0x10u) == 1u);
+    CHECK(g_fake.phone_removed_calls == removed_before + 2);
+
+    opts.arm_call = 1;
+    opts.subtitle = nullptr;
+    opts.choice_count = 0u;
+    opts.choices = nullptr;
+    uint32_t ada = 0u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Ada", &opts, &ada) == VISE_OK);
+    opts.arm_call = 0;
+    uint32_t bea = 0u;
+    CHECK(api->phone_contact_callable_add(api->ctx, 0u, "Bea", &opts, &bea) == VISE_OK);
+    CHECK(peek(false, event) == 0u);
+    CHECK(peek(false, event) == 0u);
+    CHECK(read32(main_list, 0x10u) == 3u && read32(all_list, 0x10u) == 3u);
+    const uint32_t live_before = runtime.phone_call.id;
+    event = Event{select, 2u, bea, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == 0u && event.hash == bea);
+    CHECK(runtime.phone_call.id == live_before);
+    polled = {};
+    CHECK(api->phone_contact_callable_poll(api->ctx, bea, &polled) == VISE_OK);
+    CHECK(polled.kind == VISE_GAMEUI_PHONE_CONTACT_EVENT_SELECT && polled.call_id == 0u);
+
+    CHECK(api->phone_contact_callable_clear(api->ctx) == VISE_OK);
+    for (int step = 0; step < 8 && (read32(main_list, 0x10u) > 1u || read32(all_list, 0x10u) > 1u); ++step)
+        CHECK(peek(false, event) == 0u);
+    CHECK(read32(main_list, 0x10u) == 1u && read32(all_list, 0x10u) == 1u);
+
+    uint32_t legacy = 0u;
+    CHECK(api->phone_contact_add(api->ctx, 0u, "Handler", nullptr, 412u, &legacy) == VISE_OK);
+    CHECK(peek(false, event) == 0u);
+    CHECK(read32(main_list, 0x10u) == 2u && read32(all_list, 0x10u) == 2u);
+    event = Event{select, 1u, call_hash, 0u, 0u};
+    CHECK(peek(true, event) == 1u && event.type == select && event.hash == call_hash);
+    CHECK(stock_controller(event) && controller_calls == calls_before + 1);
+    CHECK(runtime.phone_callable_selected == 0u);
+
+    game_ui_set_phone_contacts_ready(runtime, false);
+    game_ui_set_phone_ready(runtime, false);
+    game_ui_text_reset();
+    return true;
+}
+
 bool test_pause_settings_validation()
 {
     reset_fake();
@@ -3625,75 +4065,6 @@ bool test_settings_value_change_and_section_count()
     return true;
 }
 
-bool test_pause_ordered_attach()
-{
-    reset_fake();
-    GameUiRuntime runtime{};
-    configure_runtime(runtime, nullptr);
-    runtime.image_base = 0x140000000ull;
-    runtime.pause_symbols_ok = true;
-    runtime.pause_ready = true;
-    runtime.game.pause_is_panel = nullptr;
-    (void)make_game_ui_api(runtime);
-    set_fake_pause_trampolines(true);
-    uint32_t exit_id = 0u, first_id = 0u, second_id = 0u;
-    CHECK(game_ui_pause_plugin_row_add(runtime, "Exit", 100, &exit_id, VISE_PAUSE_ICON_QUIT) == VISE_OK);
-    CHECK(game_ui_pause_plugin_row_add(runtime, "First", 0, &first_id, VISE_PAUSE_ICON_GAME) == VISE_OK);
-    CHECK(game_ui_pause_plugin_row_add(runtime, "Second", 0, &second_id) == VISE_OK);
-
-    std::array<uint8_t, 0x200> root{};
-    std::array<std::array<uint8_t, 0x200>, 9> rows{};
-    std::array<std::array<uint8_t, 0x200>, 9> labels{};
-    std::array<std::array<std::array<uint8_t, 0x1a0>, 3>, 9> icons{};
-    std::array<void*, 9> row_ptrs{};
-    std::array<std::array<void*, 4>, 9> label_ptrs{};
-    const auto putptr = [](void* base, std::size_t offset, const void* value) {
-        std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
-    };
-    const auto put32 = [](void* base, std::size_t offset, uint32_t value) {
-        std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
-    };
-    const auto put64 = [](void* base, std::size_t offset, uint64_t value) {
-        std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
-    };
-    putptr(root.data(), 0u, reinterpret_cast<void*>(runtime.image_base + 0x631AD00u));
-    put32(root.data(), 0x16cu, static_cast<uint32_t>(rows.size()));
-    putptr(root.data(), 0x170u, row_ptrs.data());
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        row_ptrs[i] = rows[i].data();
-        label_ptrs[i][0] = labels[i].data();
-        for (std::size_t icon = 0; icon < 3; ++icon) {
-            label_ptrs[i][icon + 1u] = icons[i][icon].data();
-            putptr(icons[i][icon].data(), 0u, reinterpret_cast<void*>(runtime.image_base + 0x619DBA0u));
-            put64(icons[i][icon].data(), 0x188u, icon == 2u ? 0x75C5206AEF67001Bull : 0xF12C8D5E71C5119Bull);
-            put32(icons[i][icon].data(), 0x190u, icon == 0u ? 0xEEEF2841u :
-                                                 icon == 1u ? 0xB832F9A3u : 0x12345678u);
-        }
-        putptr(rows[i].data(), 0u, reinterpret_cast<void*>(runtime.image_base + 0x6310470u));
-        put32(rows[i].data(), 0x16cu, 4u);
-        putptr(rows[i].data(), 0x170u, label_ptrs[i].data());
-        putptr(labels[i].data(), 0u, reinterpret_cast<void*>(runtime.image_base + 0x61A2C90u));
-        put32(labels[i].data(), 0x198u, 0x2226FB22u);
-    }
-
-    game_ui_pause_attach(nullptr, root.data(), 0u);
-    CHECK(runtime.pause_rows[1].widget == rows[6].data());
-    CHECK(runtime.pause_rows[2].widget == rows[7].data());
-    CHECK(runtime.pause_rows[0].widget == rows[8].data());
-    CHECK(read_u32_test(labels[6].data(), 0x198u) == runtime.pause_rows[1].label);
-    CHECK(read_u32_test(labels[7].data(), 0x198u) == runtime.pause_rows[2].label);
-    CHECK(read_u32_test(labels[8].data(), 0x198u) == runtime.pause_rows[0].label);
-    CHECK(read_u32_test(icons[5][0].data(), 0x190u) == 0xEEEF2841u);
-    CHECK(read_u32_test(icons[6][0].data(), 0x190u) == 0x49F450F8u);
-    CHECK(read_u32_test(icons[6][1].data(), 0x190u) == 0x93D02962u);
-    CHECK(read_u32_test(icons[7][0].data(), 0x190u) == 0xEEEF2841u);
-    CHECK(read_u32_test(icons[8][0].data(), 0x190u) == 0x0BC80642u);
-    CHECK(read_u32_test(icons[8][1].data(), 0x190u) == 0xBD1D2485u);
-    CHECK(read_u32_test(icons[8][2].data(), 0x190u) == 0x12345678u);
-    set_fake_pause_trampolines(false);
-    return true;
-}
-
 bool test_pause_parser_detour()
 {
     reset_fake();
@@ -3720,15 +4091,12 @@ bool test_pause_parser_detour()
 
     uint32_t id = 0u;
     CHECK(api->pause_row_add(api->ctx, "LARP", &id) == VISE_OK);
-    uint32_t other_id = 0u;
-    CHECK(game_ui_pause_plugin_row_add(runtime, "RADIO", -5, &other_id) == VISE_OK);
 
     alignas(8) std::array<uint8_t, 0x68> source{};
     std::array<std::array<uint8_t, 0x68>, 7> children{};
     // Each row/stack child needs at least three leaf children; the shape check
     // counts them by walking +0x48/+0x30, not a fixed count offset.
-    std::array<std::array<std::array<uint8_t, 0x68>, 3>, 7> leaves{};
-    std::array<std::array<char, 32>, 7> names{};
+    std::array<std::array<std::array<uint8_t, 0x40>, 3>, 7> leaves{};
     const auto putptr = [](void* base, std::size_t offset, void* v) {
         std::memcpy(static_cast<uint8_t*>(base) + offset, &v, sizeof(v));
     };
@@ -3739,63 +4107,19 @@ bool test_pause_parser_detour()
         putptr(children[i].data(), 0x48u, leaves[i][0].data());
         for (std::size_t j = 0; j + 1u < leaves[i].size(); ++j)
             putptr(leaves[i][j].data(), 0x30u, leaves[i][j + 1u].data());
-        std::snprintf(names[i].data(), names[i].size(), "Stock%zu", i);
-        if (i == 5u) {
-            constexpr char settings_name[] = "PREFAB_List_Item_Settings";
-            std::memcpy(names[i].data(), settings_name, sizeof(settings_name));
-        }
-        static char name_tag[] = "Name";
-        putptr(leaves[i][0].data(), 0u, name_tag);
-        putptr(leaves[i][0].data(), 0x50u, names[i].data());
-        leaves[i][0][0x1au] = 0x20u;
-        const uint32_t size = static_cast<uint32_t>(std::strlen(names[i].data()) + 2u);
-        const uint32_t capacity = static_cast<uint32_t>(names[i].size());
-        std::memcpy(leaves[i][0].data() + 0x58u, &size, sizeof(size));
-        std::memcpy(leaves[i][0].data() + 0x5cu, &capacity, sizeof(capacity));
     }
     putptr(source.data(), 0x48u, children[0].data());
 
     for (int i = 0; i < 1400; ++i)
         game_ui_pause_parse_array(nullptr, source.data(), nullptr);
     CHECK(g_ps.pause_parse_calls == 1401);
-    CHECK(g_ps.pause_copies == 2);
-    CHECK(g_ps.pause_inserts == 2);
-    CHECK(std::strcmp(names[5].data(), "PREFAB_List_Item_Settings") == 0);
-    CHECK(std::strcmp(g_ps.pause_copy_names[0].data(), names[5].data()) != 0);
-    CHECK(std::strcmp(g_ps.pause_copy_names[0].data(), g_ps.pause_copy_names[1].data()) != 0);
-    char expected_name[32]{};
-    std::snprintf(expected_name, sizeof(expected_name), "PREFAB_List_Item_%08X", other_id);
-    CHECK(std::strcmp(g_ps.pause_copy_names[0].data(), expected_name) == 0);
-    std::snprintf(expected_name, sizeof(expected_name), "PREFAB_List_Item_%08X", id);
-    CHECK(std::strcmp(g_ps.pause_copy_names[1].data(), expected_name) == 0);
+    CHECK(g_ps.pause_copies == 1);
+    CHECK(g_ps.pause_inserts == 1);
     CHECK(warnings == 0);
     CHECK(api->pause_row_remove(api->ctx, id) == VISE_OK);
     CHECK(api->pause_row_add(api->ctx, "LARP", &id) == VISE_OK);
     game_ui_pause_parse_array(nullptr, source.data(), nullptr);
-    CHECK(g_ps.pause_inserts == 2);
-
-    auto bad_source = source;
-    names[5][0] = 'X';
-    game_ui_pause_parse_array(nullptr, bad_source.data(), nullptr);
-    CHECK(!runtime.pause_ready.load() && warnings == 1 && g_ps.pause_inserts == 2);
-    names[5][0] = 'P';
-    warnings = 0;
-    game_ui_set_pause_ready(runtime, true);
-
-    auto collision_source = source;
-    const auto old_name = names[4];
-    uint32_t old_size = 0u;
-    std::memcpy(&old_size, leaves[4][0].data() + 0x58u, sizeof(old_size));
-    names[4].fill('\0');
-    std::snprintf(names[4].data(), names[4].size(), "PREFAB_List_Item_%08X", id);
-    const uint32_t collision_size = 27u;
-    std::memcpy(leaves[4][0].data() + 0x58u, &collision_size, sizeof(collision_size));
-    game_ui_pause_parse_array(nullptr, collision_source.data(), nullptr);
-    CHECK(!runtime.pause_ready.load() && warnings == 1 && g_ps.pause_inserts == 2);
-    names[4] = old_name;
-    std::memcpy(leaves[4][0].data() + 0x58u, &old_size, sizeof(old_size));
-    warnings = 0;
-    game_ui_set_pause_ready(runtime, true);
+    CHECK(g_ps.pause_inserts == 1);
 
 #if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
     runtime.game.pause_copy_element = [](void*) -> void* {
@@ -3895,6 +4219,302 @@ bool test_pause_parser_other_arrays()
     CHECK(g_ps.pause_copies == 0 && g_ps.pause_inserts == 0);
     CHECK(warnings == 0);
     CHECK(runtime.pause_ready.load());
+    set_fake_pause_trampolines(false);
+    return true;
+}
+
+bool test_pause_visibility_predicate()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    (void)make_game_ui_api(runtime);
+    set_fake_pause_trampolines(true);
+    alignas(8) std::array<uint8_t, 0x40> manager{};
+    alignas(8) std::array<uint8_t, 0x10> entry{};
+    alignas(8) std::array<uint8_t, 0x40> component{};
+    runtime.image_base = reinterpret_cast<uintptr_t>(manager.data()) - 0x0999ABD8u;
+    const uint16_t one = 1u;
+    const uint32_t pause_hash = 0x01C46AD2u;
+    void* entries = entry.data();
+    void* widget = component.data();
+    std::memcpy(manager.data() + 0x20u, &entries, sizeof(entries));
+    std::memcpy(manager.data() + 0x28u, &one, sizeof(one));
+    std::memcpy(entry.data(), &pause_hash, sizeof(pause_hash));
+    std::memcpy(entry.data() + 8u, &widget, sizeof(widget));
+    const auto probe = [&]() {
+        (void)game_ui_pause_route(nullptr, nullptr);
+        return runtime.pause_open;
+    };
+    CHECK(!probe()); // Component state must be 2.
+    component[0x22u] = 2u;
+    CHECK(probe());
+    component[0x20u] = 1u;
+    CHECK(!probe());
+    component[0x20u] = 0u;
+    for (uint32_t visibility = 0u; visibility < 8u; ++visibility) {
+        std::memcpy(component.data() + 0x1Cu, &visibility, sizeof(visibility));
+        CHECK(probe() == ((visibility & 2u) != 0u || (visibility & 1u) == 0u));
+    }
+    component[0x1Cu] = 0u;
+    component[0x38u] = 1u; // Old, unverified doc offsets must not gate visibility.
+    CHECK(probe());
+    entry[0] ^= 1u;
+    CHECK(!probe());
+    entry[0] ^= 1u;
+    widget = nullptr;
+    std::memcpy(entry.data() + 8u, &widget, sizeof(widget));
+    CHECK(!probe());
+    manager[0x28u] = 0u;
+    CHECK(!probe());
+    const uint16_t excessive = 513u;
+    std::memcpy(manager.data() + 0x28u, &excessive, sizeof(excessive));
+    CHECK(!probe());
+#if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+    runtime.image_base = 0x1000u;
+    CHECK(!probe()); // Unreadable screen table fails closed.
+#endif
+    runtime.image_base = 0u;
+    CHECK(!probe());
+    set_fake_pause_trampolines(false);
+    return true;
+}
+
+bool test_pause_luau_router_gate()
+{
+    reset_fake();
+    game_ui_page_events_reset();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.image_base = 0x140000000ull;
+    runtime.pause_symbols_ok = true;
+    runtime.page_ready = true;
+    runtime.game.pause_is_open = [] { return g_ps.pause_visible; };
+    game_ui_set_pause_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    set_fake_pause_trampolines(true);
+    uint32_t id = 0u;
+    CHECK(api->pause_row_add(api->ctx, "Script row", &id) == VISE_OK);
+    alignas(8) std::array<uint8_t, 0x200> row{};
+    alignas(8) std::array<uint8_t, 0x38> router{};
+    alignas(8) std::array<uint8_t, 0x38> phone{};
+    void* vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(
+        runtime.image_base + 0x6310470u));
+    std::memcpy(row.data(), &vtable, sizeof(vtable));
+    runtime.pause_rows[0].widget = row.data();
+    const auto message = [&](uint32_t rva) {
+        return runtime.image_base + rva;
+    };
+    uint64_t focus = message(0x6317300u);
+    uint64_t accept = message(0x6318160u);
+    const auto refocus = [&]() {
+        g_ps.focus_widget = row.data();
+        g_ps.focus_message = &focus;
+        (void)game_ui_pause_route(router.data(), nullptr);
+    };
+    refocus();
+    CHECK(runtime.pause_focus_live);
+    CHECK(game_ui_pause_route(phone.data(), &accept) == 7);
+    CHECK(g_fake.page_push_calls == 0 && runtime.pause_focused == -1);
+    refocus();
+    g_ps.pause_visible = false;
+    CHECK(game_ui_pause_route(router.data(), &accept) == 7);
+    CHECK(g_fake.page_push_calls == 0 && !runtime.pause_router);
+    g_ps.pause_visible = true;
+    runtime.pause_rows[0].widget = row.data();
+    refocus();
+    CHECK(game_ui_pause_route(router.data(), &accept) == 1);
+    CHECK(g_fake.page_push_calls == 1 && runtime.pause_rows[0].page != 0u);
+    CHECK(api->pause_row_remove(api->ctx, id) == VISE_OK);
+    game_ui_page_events_reset();
+    set_fake_pause_trampolines(false);
+    return true;
+}
+
+bool test_pause_stock_icons()
+{
+    for (uint32_t stock = 0u; stock <= 5u; ++stock) {
+        reset_fake();
+        GameUiRuntime runtime{};
+        configure_runtime(runtime, nullptr);
+        runtime.image_base = 0x140000000ull;
+        runtime.pause_symbols_ok = true;
+        game_ui_set_pause_ready(runtime, true);
+        (void)make_game_ui_api(runtime);
+        set_fake_pause_trampolines(true);
+        uint32_t id = 99u;
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_KEY,
+            0u, 0u, &id) == VISE_ERR_NOT_SUPPORTED && id == 0u);
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_NONE,
+            0u, 0u, &id) == VISE_ERR_NOT_SUPPORTED && id == 0u);
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_STOCK,
+            6u, 0u, &id) == VISE_ERR_INVALID_ARG && id == 0u);
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_STOCK,
+            stock, 0u, nullptr) == VISE_ERR_INVALID_ARG);
+        CHECK(game_ui_pause_plugin_row_add_ex(runtime, "Icon row", VISE_PAUSE_ICON_STOCK,
+            stock, 0u, &id) == VISE_OK);
+        CHECK(runtime.pause_rows[0].icon_index == stock);
+        const auto putptr = [](void* base, std::size_t offset, void* value) {
+            std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+        };
+        const auto put32 = [](void* base, std::size_t offset, uint32_t value) {
+            std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+        };
+        std::array<uint8_t, 0x68> source{};
+        std::array<std::array<uint8_t, 0x68>, 7> elements{};
+        std::array<std::array<uint8_t, 0x68>, 7> leaves{};
+        for (std::size_t i = 0u; i < elements.size(); ++i) {
+            putptr(elements[i].data(), 0x48u, leaves[i].data());
+            if (i + 1u < elements.size())
+                putptr(elements[i].data(), 0x30u, elements[i + 1u].data());
+        }
+        putptr(source.data(), 0x48u, elements[0].data());
+        game_ui_pause_parse_array(nullptr, source.data(), nullptr);
+        game_ui_pause_parse_array(nullptr, source.data(), nullptr);
+        CHECK(g_ps.pause_copies == 1 && g_ps.pause_inserts == 1);
+        CHECK(g_ps.pause_copy_sources[0] == elements[stock].data());
+
+        // The runtime tree contains six stock rows and our clone, with several
+        // text nodes. Only hashes also found on the chosen template are replaced.
+        alignas(8) std::array<uint8_t, 0x200> panel{};
+        std::array<std::array<uint8_t, 0x200>, 7> rows{};
+        std::array<std::array<std::array<uint8_t, 0x200>, 3>, 7> text{};
+        std::array<void*, 7> row_pointers{};
+        std::array<std::array<void*, 3>, 7> text_pointers{};
+        std::array<uint32_t, 6> titles{};
+        for (std::size_t i = 0u; i < titles.size(); ++i)
+            titles[i] = i == 5u ? 0x2226FB22u : 0x12340000u + static_cast<uint32_t>(i);
+        const auto vtable = [&](uint32_t rva) {
+            return reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + rva));
+        };
+        for (std::size_t i = 0u; i < rows.size(); ++i) {
+            row_pointers[i] = rows[i].data();
+            putptr(rows[i].data(), 0u, vtable(0x6310470u));
+            put32(rows[i].data(), 0x16Cu, 3u);
+            putptr(rows[i].data(), 0x170u, text_pointers[i].data());
+            const uint32_t index = i == 6u ? stock : static_cast<uint32_t>(i);
+            for (std::size_t j = 0u; j < text[i].size(); ++j) {
+                text_pointers[i][j] = text[i][j].data();
+                putptr(text[i][j].data(), 0u, vtable(j == 1u ? 0x61A38E0u : 0x61A2C90u));
+                const uint32_t hash = j == 0u ? titles[index] :
+                    (j == 1u ? 0x43210000u + index : (i == 6u ? 0xBADu : 0xABCu));
+                put32(text[i][j].data(), 0x198u, hash);
+                putptr(text[i][j].data(), 0x190u, &panel);
+            }
+        }
+        putptr(panel.data(), 0u, vtable(0x631AD00u));
+        put32(panel.data(), 0x16Cu, static_cast<uint32_t>(rows.size()));
+        putptr(panel.data(), 0x170u, row_pointers.data());
+        put32(rows[6].data(), 0x148u, 0xA0002001u);
+        game_ui_pause_attach(nullptr, panel.data(), 0u);
+        CHECK(runtime.pause_ready.load() && runtime.pause_rows[0].widget == rows[6].data());
+        CHECK(read_u32_test(text[6][0].data(), 0x198u) == runtime.pause_rows[0].label);
+        CHECK(read_u32_test(text[6][1].data(), 0x198u) == runtime.pause_rows[0].label);
+        CHECK(read_u32_test(text[6][2].data(), 0x198u) == 0xBADu);
+        CHECK(read_u32_test(rows[6].data(), 0x148u) == 0xA0000001u);
+        void* resolved = &panel;
+        std::memcpy(&resolved, text[6][0].data() + 0x190u, sizeof(resolved));
+        CHECK(resolved == nullptr);
+        for (std::size_t i = 0u; i < titles.size(); ++i)
+            CHECK(read_u32_test(text[i][0].data(), 0x198u) == titles[i]);
+        CHECK(game_ui_pause_plugin_row_remove(runtime, id) == VISE_OK);
+        set_fake_pause_trampolines(false);
+    }
+    return true;
+}
+
+bool test_pause_order_names_and_quit_icon()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.image_base = 0x140000000ull;
+    runtime.pause_symbols_ok = true;
+    game_ui_set_pause_ready(runtime, true);
+    (void)make_game_ui_api(runtime);
+    set_fake_pause_trampolines(true);
+    uint32_t quit = 0u, game = 0u, settings = 0u;
+    CHECK(game_ui_pause_plugin_row_add_ordered(runtime, "Quit", 100, VISE_PAUSE_ICON_QUIT_TEXTURE,
+                                               5u, 0u, &quit) == VISE_OK);
+    CHECK(game_ui_pause_plugin_row_add_ordered(runtime, "Game", 0, VISE_PAUSE_ICON_STOCK,
+                                               1u, 0u, &game) == VISE_OK);
+    CHECK(game_ui_pause_plugin_row_add_ordered(runtime, "Settings", 0, VISE_PAUSE_ICON_DEFAULT,
+                                               5u, 0u, &settings) == VISE_OK);
+    const auto putptr = [](void* base, std::size_t offset, void* value) {
+        std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+    };
+    const auto put32 = [](void* base, std::size_t offset, uint32_t value) {
+        std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+    };
+    const auto put64 = [](void* base, std::size_t offset, uint64_t value) {
+        std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+    };
+    std::array<uint8_t, 0x68> source{};
+    std::array<std::array<uint8_t, 0x68>, 7> elements{};
+    std::array<std::array<uint8_t, 0x68>, 7> leaves{};
+    std::array<std::array<char, 64>, 7> names{};
+    const char* stock_names[] = {"PREFAB_List_Item_Map", "PREFAB_List_Item_Game",
+                                 "PREFAB_List_Item_Offers", "PREFAB_List_Item_Help",
+                                 "PREFAB_List_Item_PhotoMode", "PREFAB_List_Item_Settings", "Stack"};
+    static char name_tag[] = "Name";
+    for (std::size_t i = 0; i < elements.size(); ++i) {
+        putptr(elements[i].data(), 0x48u, leaves[i].data());
+        if (i + 1u < elements.size()) putptr(elements[i].data(), 0x30u, elements[i + 1u].data());
+        std::snprintf(names[i].data(), names[i].size(), "%s", stock_names[i]);
+        putptr(leaves[i].data(), 0u, name_tag);
+        putptr(leaves[i].data(), 0x50u, names[i].data());
+        leaves[i][0x1au] = 0x20u;
+        put32(leaves[i].data(), 0x58u, static_cast<uint32_t>(std::strlen(names[i].data()) + 2u));
+        put32(leaves[i].data(), 0x5cu, static_cast<uint32_t>(names[i].size()));
+    }
+    putptr(source.data(), 0x48u, elements[0].data());
+    game_ui_pause_parse_array(nullptr, source.data(), nullptr);
+    CHECK(g_ps.pause_copies == 3 && g_ps.pause_inserts == 3);
+    CHECK(g_ps.pause_copy_sources[0] == elements[1].data());
+    CHECK(g_ps.pause_copy_sources[1] == elements[5].data());
+    CHECK(g_ps.pause_copy_sources[2] == elements[5].data());
+    CHECK(std::strcmp(g_ps.pause_copy_names[0].data(), stock_names[1]) != 0);
+    CHECK(std::strcmp(g_ps.pause_copy_names[1].data(), stock_names[5]) != 0);
+    CHECK(std::strcmp(g_ps.pause_copy_names[1].data(), g_ps.pause_copy_names[2].data()) != 0);
+
+    std::array<uint8_t, 0x200> panel{};
+    std::array<std::array<uint8_t, 0x200>, 9> rows{};
+    std::array<std::array<uint8_t, 0x200>, 9> labels{};
+    std::array<std::array<std::array<uint8_t, 0x1a0>, 2>, 9> icons{};
+    std::array<void*, 9> row_pointers{};
+    std::array<std::array<void*, 3>, 9> children{};
+    const auto vtable = [&](uint32_t rva) {
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + rva));
+    };
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        row_pointers[i] = rows[i].data();
+        putptr(rows[i].data(), 0u, vtable(0x6310470u));
+        put32(rows[i].data(), 0x16cu, 3u);
+        putptr(rows[i].data(), 0x170u, children[i].data());
+        children[i][0] = labels[i].data();
+        putptr(labels[i].data(), 0u, vtable(0x61A2C90u));
+        const auto source_index = i == 6u ? 1u : i >= 7u ? 5u : i;
+        put32(labels[i].data(), 0x198u, source_index == 5u ? 0x2226FB22u : 0x12340000u + static_cast<uint32_t>(source_index));
+        for (std::size_t j = 0; j < 2; ++j) {
+            children[i][j + 1u] = icons[i][j].data();
+            putptr(icons[i][j].data(), 0u, vtable(0x619DBA0u));
+            put64(icons[i][j].data(), 0x188u, 0xF12C8D5E71C5119Bull);
+            put32(icons[i][j].data(), 0x190u, source_index == 1u
+                ? (j == 0u ? 0x49F450F8u : 0x93D02962u)
+                : (j == 0u ? 0xEEEF2841u : 0xB832F9A3u));
+        }
+    }
+    putptr(panel.data(), 0u, vtable(0x631AD00u));
+    put32(panel.data(), 0x16cu, 9u);
+    putptr(panel.data(), 0x170u, row_pointers.data());
+    game_ui_pause_attach(nullptr, panel.data(), 0u);
+    CHECK(runtime.pause_rows[1].widget == rows[6].data());
+    CHECK(runtime.pause_rows[2].widget == rows[7].data());
+    CHECK(runtime.pause_rows[0].widget == rows[8].data());
+    CHECK(read_u32_test(icons[6][0].data(), 0x190u) == 0x49F450F8u);
+    CHECK(read_u32_test(icons[7][0].data(), 0x190u) == 0xEEEF2841u);
+    CHECK(read_u32_test(icons[8][0].data(), 0x190u) == 0x0BC80642u);
+    CHECK(read_u32_test(icons[8][1].data(), 0x190u) == 0xBD1D2485u);
     set_fake_pause_trampolines(false);
     return true;
 }
@@ -4453,7 +5073,11 @@ bool test_phone_app_multipage()
         reinterpret_cast<void*>(&fake_phone_original));
     game_ui_set_phone_ready(runtime, true);
     game_ui_set_phone_events_ready(runtime, true);
-    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
+    const auto peek = +[](uint32_t, void* ev) -> uint8_t {
+        if (!ev)
+            return 0u;
+        return *static_cast<const uint32_t*>(ev) != 0u ? 1u : 0u;
+    };
     game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
     const auto* api = make_game_ui_api(runtime);
 
@@ -4536,9 +5160,15 @@ bool test_phone_app_multipage()
         uint32_t ev[6] = {0x984750E7u, idx, id};
         return game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0u;
     };
+    auto drain_empty_peek = [&]() {
+        uint32_t empty[6] = {};
+        (void)game_ui_phone_event_peek(channel, empty);
+    };
     auto launch_focused = [&]() -> bool {
         uint32_t ev[6] = {0xB841988Cu, 0u, 0xE15DE0A1u};
-        return game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0u;
+        const bool ok = game_ui_phone_event_peek(channel, ev) == 1u && ev[0] == 0u;
+        drain_empty_peek();
+        return ok;
     };
 
     reset_stock_grid(12u); // 4 free slots in room 16
@@ -4680,6 +5310,27 @@ bool test_phone_app_multipage()
     CHECK(tile_id(12u) == ids[0] && tile_id(13u) == ids[4] && tile_id(14u) == ids[6] &&
           tile_id(15u) == newcomer);
 
+    // Issue #335 regression: 14 stock tiles, 16-slot grid (2 free slots), 4 custom apps.
+    // Two duplicate Accept peeks on the same script record without an empty peek between them
+    // must advance only ONE page (1 -> 2 -> 3 -> 4 -> 1), never skipping pages 2 and 4.
+    reset_stock_grid(14u);
+    trigger_fill();
+    CHECK(grid_count() == 16u);
+    CHECK(tile_id(14u) == phone_pager_app_id);
+    CHECK(tile_id(15u) == ids[0]);
+    CHECK(focus_tile(14u, phone_pager_app_id));
+    const uint32_t expected_order[4] = {ids[4], ids[6], newcomer, ids[0]};
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        uint32_t dup_ev[6] = {0xB841988Cu, 0u, 0xE15DE0A1u};
+        CHECK(game_ui_phone_event_peek(channel, dup_ev) == 1u && dup_ev[0] == 0u);
+        // Immediate duplicate Accept in the same record before queue drains must be ignored.
+        dup_ev[0] = 0xB841988Cu;
+        dup_ev[2] = 0xE15DE0A1u;
+        CHECK(game_ui_phone_event_peek(channel, dup_ev) == 1u && dup_ev[0] == 0u);
+        CHECK(tile_id(15u) == expected_order[step]);
+        drain_empty_peek();
+    }
+
     // 5. Tight late-game grid (14 stock apps in room 16 -> 2 free slots -> page_size = 1).
     uint32_t extra_a = 0u;
     CHECK(api->phone_app_add(api->ctx, "app_extra", "Extra", 0xC001ull, &extra_a) == VISE_OK);
@@ -4816,6 +5467,161 @@ bool test_phone_app_multipage()
 
 // Words of a stock screen's data object: a watched label is found where the
 // script writes it, shown as another label, and rows a save lacks are shown.
+bool test_text_override()
+{
+    reset_fake();
+    game_ui_text_reset();
+    GameUiRuntime runtime{}; configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->size >= offsetof(vise_gameui_api_v1, text_override) + sizeof api->text_override);
+    CHECK(api->text_override != nullptr);
+    static_assert(offsetof(vise_gameui_api_v1, text_override) >
+                  offsetof(vise_gameui_api_v1, phone_contact_callable_choose));
+    runtime.game.text_exists = &fake_title_has_station;
+    game_ui_set_text_ready(runtime, true);
+
+    constexpr uint32_t title = 0x12345678u; // the fake title has words under it
+    CHECK(api->text_set(api->ctx, title, "Police") == VISE_ERR_INVALID_ARG);
+    CHECK(api->text_override(api->ctx, 0u, "Police") == VISE_ERR_INVALID_ARG);
+    CHECK(api->text_override(api->ctx, 0x4C415251u, "Police") == VISE_ERR_INVALID_ARG);
+    CHECK(api->text_override(api->ctx, title, "") == VISE_ERR_INVALID_ARG);
+    CHECK(api->text_override(api->ctx, title, "Police") == VISE_OK);
+    CHECK(game_ui_text_is_ours(title));
+    const char* words = set_text_words(title);
+    CHECK(words && std::strcmp(words, "Police") == 0);
+    CHECK(api->text_override(api->ctx, title, "Fire") == VISE_OK);
+    words = set_text_words(title);
+    CHECK(words && std::strcmp(words, "Fire") == 0);
+    // Cleared, the title's own words are served again.
+    CHECK(api->text_clear(api->ctx, title) == VISE_OK);
+    CHECK(!game_ui_text_is_ours(title));
+    CHECK(api->text_clear(api->ctx, title) == VISE_ERR_NOT_FOUND);
+
+    game_ui_text_reset();
+    return true;
+}
+
+bool test_phone_select_watch()
+{
+    reset_fake();
+    GameUiRuntime runtime{}; configure_runtime(runtime, nullptr);
+    runtime.phone_symbols_ok = true;
+    game_ui_phone_hook_install(
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original),
+        reinterpret_cast<void*>(&fake_phone_original));
+    game_ui_set_phone_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    CHECK(api->size >= offsetof(vise_gameui_api_v1, phone_select_poll) +
+                       sizeof api->phone_select_poll);
+    CHECK(api->phone_select_watch != nullptr && api->phone_select_poll != nullptr);
+
+    constexpr uint32_t channel = 0xC44A10D7u;
+    constexpr uint32_t select = 0xB841988Cu;
+    constexpr uint32_t wallpaper = 0xE4985CC2u;
+    constexpr uint32_t ringtone = 0x9493EF99u;
+    uint32_t count = 7u;
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 1) == VISE_ERR_NOT_SUPPORTED);
+    runtime.phone_event_symbols_ok = true;
+    game_ui_set_phone_events_ready(runtime, true);
+    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
+    game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+
+    CHECK(api->phone_select_watch(api->ctx, 0u, 1) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, nullptr) == VISE_ERR_INVALID_ARG);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_ERR_NOT_FOUND && count == 0u);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_ERR_NOT_FOUND);
+
+    // Nothing watched: a Settings press reaches the script untouched.
+    uint32_t free_press[3] = {select, 0u, wallpaper};
+    CHECK(game_ui_phone_event_peek(channel, free_press) == 1u && free_press[0] == select);
+
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 1) == VISE_OK);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 1) == VISE_OK); // a second hold
+    uint32_t press[3] = {select, 0u, wallpaper};
+    CHECK(game_ui_phone_event_peek(channel, press) == 1u && press[0] == 0u);
+    // The same record presented again before the queue moves on counts once.
+    press[0] = select;
+    CHECK(game_ui_phone_event_peek(channel, press) == 1u && press[0] == 0u);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_OK && count == 1u);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_OK && count == 0u);
+    // An empty read ends the press; the next one counts again.
+    game_ui_phone_event_original().store(
+        reinterpret_cast<void*>(+[](uint32_t, void*) -> uint8_t { return 0u; }));
+    uint32_t none[3] = {};
+    CHECK(game_ui_phone_event_peek(channel, none) == 0u);
+    game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+    press[0] = select;
+    CHECK(game_ui_phone_event_peek(channel, press) == 1u && press[0] == 0u);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_OK && count == 1u);
+
+    // Other rows, other channels and other event types pass.
+    uint32_t other[3] = {select, 1u, ringtone};
+    CHECK(game_ui_phone_event_peek(channel, other) == 1u && other[0] == select);
+    uint32_t elsewhere[3] = {select, 0u, wallpaper};
+    CHECK(game_ui_phone_event_peek(42u, elsewhere) == 1u && elsewhere[0] == select);
+    uint32_t focus[3] = {0x984750E7u, 0u, wallpaper};
+    CHECK(game_ui_phone_event_peek(channel, focus) == 1u && focus[0] == 0x984750E7u);
+
+    // Each hold needs its own off; then presses pass again.
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_OK);
+    press[0] = select;
+    CHECK(game_ui_phone_event_peek(channel, press) == 1u && press[0] == 0u);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_OK);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_ERR_NOT_FOUND);
+    press[0] = select;
+    CHECK(game_ui_phone_event_peek(channel, press) == 1u && press[0] == select);
+
+    // At most 16 hashes.
+    for (uint32_t i = 0u; i < 16u; ++i)
+        CHECK(api->phone_select_watch(api->ctx, 0x1000u + i, 1) == VISE_OK);
+    CHECK(api->phone_select_watch(api->ctx, 0x2000u, 1) == VISE_ERR_OUT_OF_MEMORY);
+    for (uint32_t i = 0u; i < 16u; ++i)
+        CHECK(api->phone_select_watch(api->ctx, 0x1000u + i, 0) == VISE_OK);
+    CHECK(runtime.phone_select_watch_count.load() == 0u);
+    game_ui_phone_event_original().store(nullptr);
+
+    // The game's own path: the script's peek native, record in script storage.
+    struct PeekCell {
+        uint64_t* args;
+        uint64_t* result;
+        uint32_t flags = 0u;
+    };
+    static bool has_event = false;
+    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
+        auto* cell = static_cast<PeekCell*>(raw);
+        *cell->result = has_event ? 1u : 0u;
+    })};
+    const auto native_peek = [&](bool present, uint32_t* record) {
+        has_event = present;
+        uint64_t args[]{channel, reinterpret_cast<uint64_t>(record)};
+        PeekCell cell{args, args};
+        game_ui_phone_peek_message(&cell, &original);
+    };
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 1) == VISE_OK);
+    uint32_t record[4] = {select, 0u, wallpaper, 0u};
+    native_peek(true, record);
+    CHECK(record[0] == 0u);
+    record[0] = select;
+    native_peek(true, record); // the same record again: one press
+    CHECK(record[0] == 0u);
+    native_peek(false, record); // the queue is empty
+    record[0] = select;
+    native_peek(true, record);
+    CHECK(record[0] == 0u);
+    CHECK(api->phone_select_poll(api->ctx, wallpaper, &count) == VISE_OK && count == 2u);
+    uint32_t ring[4] = {select, 1u, ringtone, 0u};
+    native_peek(true, ring);
+    CHECK(ring[0] == select);
+    CHECK(api->phone_select_watch(api->ctx, wallpaper, 0) == VISE_OK);
+    record[0] = select;
+    native_peek(true, record);
+    CHECK(record[0] == select);
+    return true;
+}
+
 bool test_phone_label_watch_show_rows()
 {
     reset_fake();
@@ -6307,6 +7113,7 @@ bool test_pause_plugin_callbacks()
     GameUiRuntime runtime{};
     configure_runtime(runtime, nullptr);
     runtime.image_base = 0x140000000ull;
+    runtime.game.pause_is_open = [] { return g_ps.pause_visible; };
     runtime.pause_symbols_ok = true;
     game_ui_set_override_ready(runtime, false);
     game_ui_set_pause_ready(runtime, true);
@@ -6318,11 +7125,11 @@ bool test_pause_plugin_callbacks()
     // Plugin rows can register even when thread_ready() is false (e.g. inside vise_plugin_init).
     g_fake.thread_ok = false;
     uint32_t plugin_row_id = 0u;
-    CHECK(game_ui_pause_plugin_row_add(runtime, "Custom Radio", 0, &plugin_row_id) == VISE_OK);
+    CHECK(game_ui_pause_plugin_row_add(runtime, "Custom Radio", &plugin_row_id) == VISE_OK);
     CHECK(plugin_row_id != 0u);
     // Duplicate label rejected.
     uint32_t dup_id = 0u;
-    CHECK(game_ui_pause_plugin_row_add(runtime, "Custom Radio", 0, &dup_id) ==
+    CHECK(game_ui_pause_plugin_row_add(runtime, "Custom Radio", &dup_id) ==
           VISE_ERR_ALREADY_REGISTERED);
     g_fake.thread_ok = true;
 
@@ -6330,7 +7137,10 @@ bool test_pause_plugin_callbacks()
     CHECK(api->pause_row_remove(api->ctx, plugin_row_id) == VISE_ERR_NOT_FOUND);
 
     // Attach a fake widget pointer to our plugin row and focus it via game_ui_pause_send.
-    int fake_widget = 0;
+    alignas(8) std::array<uint8_t, 0x200> fake_widget{};
+    void* row_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(
+        runtime.image_base + 0x6310470u));
+    std::memcpy(fake_widget.data(), &row_vtable, sizeof(row_vtable));
     {
         std::lock_guard<std::mutex> guard(runtime.pause_mutex);
         runtime.pause_rows[0].widget = &fake_widget;
@@ -6372,7 +7182,7 @@ bool test_pause_plugin_callbacks()
             ++h.command_count;
             h.last_rva = event_rva;
             h.last_kind = kind;
-            if (h.return_on_back && event_rva == kBackEventRva) {
+            if (h.return_on_back && event_rva == 0x6318170ull) {
                 (void)game_ui_pause_plugin_set_page_active(*h.rt, row_id, false, true);
                 return 1;
             }
@@ -6393,28 +7203,25 @@ bool test_pause_plugin_callbacks()
     auto accept_ev = make_msg(kAcceptEventRva);
     auto down_ev = make_msg(kDownEventRva);
     auto back_ev = make_msg(kBackEventRva);
-    int fake_router = 0;
+    alignas(8) std::array<uint8_t, 0x38> fake_router{};
 
-    int stock_widget = 0;
-    int unrelated_widget = 0;
-    runtime.pause_widgets[4] = &stock_widget;
-    runtime.pause_widgets[6] = &fake_widget;
-    runtime.game.pause_lose_focus = &fake_pause_lose_focus;
-    game_ui_pause_send(&fake_widget, focus_gained.data());
-    game_ui_pause_send(&unrelated_widget, focus_gained.data());
-    CHECK(runtime.pause_focused == 0 && g_ps.pause_focus_repairs == 0);
-    game_ui_pause_send(&stock_widget, focus_gained.data());
-    CHECK(runtime.pause_focused == -1 && g_ps.pause_focus_repairs == 1 &&
-          g_ps.pause_repaired_widget == &fake_widget);
-    CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 7 &&
-          harness.select_count == 0);
-    game_ui_pause_send(&stock_widget, focus_gained.data());
-    CHECK(g_ps.pause_focus_repairs == 1);
-    g_ps.pause_route_calls = 0;
-
-    // 1. Focus row and press Accept -> on_select opens plugin page and consumes A (no game route).
+    // An Accept cannot establish router ownership, even with a live focus index.
     game_ui_pause_send(&fake_widget, focus_gained.data());
     CHECK(runtime.pause_focused == 0);
+    CHECK(runtime.pause_router == nullptr);
+    CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 7);
+    CHECK(harness.select_count == 0 && runtime.pause_focused == -1);
+    g_ps.pause_route_calls = 0;
+    const auto focus_on_pause = [&]() {
+        const int before = g_ps.pause_route_calls;
+        g_ps.focus_widget = &fake_widget;
+        g_ps.focus_message = focus_gained.data();
+        (void)game_ui_pause_route(&fake_router, down_ev.data());
+        g_ps.pause_route_calls = before;
+    };
+    // 1. Capture the router from its original focus dispatch, then select.
+    focus_on_pause();
+    CHECK(runtime.pause_router == &fake_router && runtime.pause_focused == 0);
     CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 1);
     CHECK(harness.select_count == 1 && g_ps.pause_route_calls == 0);
     CHECK(runtime.pause_rows[0].custom_page_active);
@@ -6442,11 +7249,104 @@ bool test_pause_plugin_callbacks()
     CHECK(game_ui_pause_route(&fake_router, back_ev.data()) == 7);
     CHECK(g_ps.pause_route_calls == 2);
 
+    // A restored index alone cannot arm Accept; a fresh focus delivery is required.
+    CHECK(!runtime.pause_focus_live);
+    CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 7);
+    CHECK(harness.select_count == 1);
+    focus_on_pause();
     // 6. Pressing Accept again re-enters the same pause menu entry cleanly.
     CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 1);
     CHECK(harness.select_count == 2 && runtime.pause_rows[0].custom_page_active);
 
-    // 7. Cleanup and callback teardown.
+    // Foreign routers must neither select nor dispatch commands, even while paused.
+    alignas(8) std::array<uint8_t, 0x38> phone_router{};
+    const int commands_before = harness.command_count;
+    uint32_t flags = 0xA0002001u;
+    std::memcpy(fake_widget.data() + 0x148u, &flags, sizeof(flags));
+    CHECK(game_ui_pause_route(&phone_router, accept_ev.data()) == 7);
+    CHECK(harness.select_count == 2 && harness.command_count == commands_before);
+    CHECK(runtime.pause_focused == -1);
+    CHECK(read_u32_test(fake_widget.data(), 0x148u) == (flags & ~0x2000u));
+    CHECK(game_ui_pause_route(nullptr, accept_ev.data()) == 7);
+    CHECK(harness.command_count == commands_before);
+    CHECK(game_ui_pause_plugin_set_page_active(runtime, plugin_row_id, false, false) == VISE_OK);
+
+    // The same address with changed binding lists is no longer the stamped router.
+    focus_on_pause();
+    const uint32_t changed_count = 1u;
+    for (const std::size_t offset : {0x0Cu, 0x1Cu, 0x2Cu}) {
+        std::memcpy(fake_router.data() + offset, &changed_count, sizeof(changed_count));
+        CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 7);
+        CHECK(harness.select_count == 2 && runtime.pause_focused == -1 &&
+              !runtime.pause_focus_live);
+        fake_router.fill(0u);
+        focus_on_pause();
+    }
+
+    // Two clones: focus moves without FocusLost on the first, then to a stock row.
+    uint32_t second_id = 0u;
+    CHECK(game_ui_pause_plugin_row_add(runtime, "Other row", &second_id) == VISE_OK);
+    alignas(8) std::array<uint8_t, 0x200> second_widget{};
+    std::memcpy(second_widget.data(), &row_vtable, sizeof(row_vtable));
+    runtime.pause_rows[1].widget = second_widget.data();
+    focus_on_pause();
+    std::memcpy(fake_widget.data() + 0x148u, &flags, sizeof(flags));
+    std::memcpy(second_widget.data() + 0x148u, &flags, sizeof(flags));
+    game_ui_pause_send(second_widget.data(), focus_gained.data());
+    CHECK(runtime.pause_focused == 1);
+    CHECK(read_u32_test(fake_widget.data(), 0x148u) == (flags & ~0x2000u));
+    CHECK(read_u32_test(second_widget.data(), 0x148u) == flags);
+    game_ui_pause_send(&fake_widget, focus_lost.data());
+    CHECK(runtime.pause_focused == 1); // Late loss for the previous row.
+    game_ui_pause_send(&fake_router, focus_gained.data());
+    CHECK(runtime.pause_focused == -1);
+    CHECK(read_u32_test(second_widget.data(), 0x148u) == (flags & ~0x2000u));
+    CHECK(game_ui_pause_route(&fake_router, accept_ev.data()) == 7);
+    CHECK(harness.select_count == 2);
+
+    // A nested focus delivery from the original send takes precedence.
+    g_ps.nested_focus_widget = second_widget.data();
+    g_ps.nested_focus_message = focus_gained.data();
+    game_ui_pause_send(&fake_widget, focus_gained.data());
+    CHECK(runtime.pause_focused == 1 && runtime.pause_focus_live);
+
+    // Gameplay / Phone Accept after close clears focus, page ownership and widgets.
+    focus_on_pause();
+    CHECK(game_ui_pause_plugin_set_page_active(runtime, plugin_row_id, true, false) == VISE_OK);
+    std::memcpy(fake_widget.data() + 0x148u, &flags, sizeof(flags));
+    g_ps.pause_visible = false;
+    CHECK(game_ui_pause_route(&phone_router, accept_ev.data()) == 7);
+    CHECK(harness.select_count == 2 && harness.command_count == commands_before);
+    CHECK(!runtime.pause_open && !runtime.pause_router && runtime.pause_focused == -1);
+    CHECK(!runtime.pause_rows[0].custom_page_active && !runtime.pause_rows[0].widget);
+    CHECK(read_u32_test(fake_widget.data(), 0x148u) == (flags & ~0x2000u));
+
+    // Closing inside the original router and closing without another route both reset state.
+    g_ps.pause_visible = true;
+    runtime.pause_rows[0].widget = &fake_widget;
+    focus_on_pause();
+    g_ps.close_on_route = true;
+    CHECK(game_ui_pause_route(&fake_router, down_ev.data()) == 7);
+    CHECK(!runtime.pause_open && runtime.pause_focused == -1 && !runtime.pause_router);
+    g_ps.close_on_route = false;
+    g_ps.pause_visible = true;
+    runtime.pause_rows[0].widget = &fake_widget;
+    focus_on_pause();
+    g_ps.pause_visible = false;
+    game_ui_game_thread_tick(runtime);
+    CHECK(!runtime.pause_open && runtime.pause_focused == -1 && !runtime.pause_router);
+
+#if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+    // Stale / unreadable row and event pointers are guarded on our inspection path.
+    runtime.pause_rows[0].widget = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u));
+    CHECK(game_ui_pause_route(&phone_router, accept_ev.data()) == 7);
+    g_ps.pause_visible = true;
+    runtime.pause_router = &fake_router;
+    CHECK(game_ui_pause_route(&fake_router,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u))) == 7);
+#endif
+    CHECK(game_ui_pause_plugin_row_remove(runtime, second_id) == VISE_OK);
+    // Cleanup and callback teardown.
     game_ui_set_pause_callbacks(runtime, nullptr, nullptr, nullptr, nullptr);
     CHECK(game_ui_pause_plugin_row_remove(runtime, plugin_row_id) == VISE_OK);
     CHECK(game_ui_pause_plugin_row_remove(runtime, plugin_row_id) == VISE_ERR_NOT_FOUND);
@@ -8803,6 +9703,9 @@ int main()
         !test_archive_full_name() ||
         !test_atlas_names_start_up_archives_when_the_font_is_missing() ||
 #endif
+#if (defined(_WIN32) && defined(_M_X64)) || (defined(__linux__) && defined(__x86_64__))
+        !test_lmb_symbol_verification() ||
+#endif
         !test_texture_set_hold() || !test_texture_set_limit_and_shutdown() ||
         !test_texture_sets_go_back_on_the_game_thread() || !test_ui_pictures_live() ||
         !test_text_hook() || !test_text_hook_bounds() || !test_text_key_lifecycle() || !test_text_set_lifecycle() ||
@@ -8812,16 +9715,20 @@ int main()
 #endif
         !test_page() ||
         !test_radio() || !test_phone_validation() || !test_phone_contacts_unverified() ||
-        !test_phone_contacts_bridge() || !test_phone_contacts_item_source_sync() ||
+        !test_phone_contacts_bridge() || !test_phone_contacts_callable() ||
+        !test_phone_contacts_item_source_sync() ||
         !test_phone_wallpaper() || !test_phone_call_screen() ||
         !test_phone_call_screen_gc_guard_and_validation() ||
         !test_phone_app_grid() || !test_phone_app_clone() || !test_phone_app_multipage() ||
         !test_phone_stored_messages() ||
-        !test_phone_label_watch_show_rows() || !test_thread_gate() ||
+        !test_phone_label_watch_show_rows() || !test_text_override() ||
+        !test_phone_select_watch() || !test_thread_gate() ||
         !test_prompt() ||
-        !test_prompt_without_natives() || !test_notice_refusal_frees() ||
+        !test_prompt_action_and_picture_source() || !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||
-        !test_pause_parser_detour() || !test_pause_ordered_attach() || !test_pause_parser_other_arrays() ||
+        !test_pause_parser_detour() || !test_pause_parser_other_arrays() ||
+        !test_pause_visibility_predicate() || !test_pause_luau_router_gate() ||
+        !test_pause_stock_icons() || !test_pause_order_names_and_quit_icon() ||
         !test_mission_flag_get() ||
         !test_null_ctx_and_out_param_zeroing() ||
         !test_notice_seconds_and_text_bounds() || !test_notice_cancel_preserves_prompts_on_failure() ||

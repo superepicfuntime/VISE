@@ -1,6 +1,7 @@
 #include <vise/game_ui_runtime.hpp>
 
 #include <vise/fault_guard.hpp>
+#include <vise/inline_hook.hpp>
 #include <vise/map_shapes.hpp>
 #include <vise/save_blob.hpp>
 #include <vise/text_messages.hpp>
@@ -385,10 +386,6 @@ constexpr SymbolSpec pause_symbols[] = {
     {"pause.is_panel", 0x593240u,
      "56 57 48 83 EC 28 48 8D 7C 24 24 48 89 CE 48 89 F9"},
 };
-constexpr SymbolSpec pause_lose_focus_symbol[] = {
-    {"pause.lose_focus", 0x230B540u,
-     "56 57 53 48 83 EC 40 48 8D 7C 24 28 48 89 CE"},
-};
 
 // Settings: the native rows builder.
 constexpr SymbolSpec settings_symbols[] = {
@@ -610,6 +607,9 @@ constexpr uint32_t phone_event_channel = 0xC44A10D7u;
 constexpr uint32_t phone_event_focus = 0x984750E7u;
 constexpr uint32_t phone_event_focus_lost = 0xDA4D50F6u;
 constexpr uint32_t phone_event_select = 0xB841988Cu;
+// Contacts Call action, HashParameter=CALL. The controller compares this
+// before it indexes its own contact-id array.
+constexpr uint32_t phone_contact_call_hash = 0x6273D2EDu;
 constexpr uint32_t phone_event_launch = 0xE15DE0A1u;
 constexpr uint32_t phone_event_exit = 0xDE4D21CBu;
 
@@ -1485,12 +1485,14 @@ public:
     // claims a slot for the session, which needs the title's check and so
     // may_claim; a later set swaps in the slot's other buffer, so a title
     // thread still reading the words before keeps them until the set after.
-    // A hash the title or VISE already serves is refused.
+    // A hash the title or VISE already serves is refused, unless over_title:
+    // then the words are served in place of the title's own until clear().
     SetResult set(
         uint32_t hash,
         std::string_view text,
         bool (*title_has)(uint32_t),
-        bool may_claim) noexcept
+        bool may_claim,
+        bool over_title = false) noexcept
     {
         if (hash == 0u || reserved(hash))
             return SetResult::refused;
@@ -1518,11 +1520,13 @@ public:
                 return SetResult::full;
             if (set_hashes_[index].load(std::memory_order_acquire) != 0u)
                 return SetResult::full;
-            TextExistsCall call{title_has, hash};
-            if (invoke_guarded(text_exists_thunk, &call).faulted)
-                return SetResult::fault;
-            if (call.exists)
-                return SetResult::refused;
+            if (!over_title) {
+                TextExistsCall call{title_has, hash};
+                if (invoke_guarded(text_exists_thunk, &call).faulted)
+                    return SetResult::fault;
+                if (call.exists)
+                    return SetResult::refused;
+            }
             SetSlot& slot = set_slots_[index];
             slot.active = 0u;
             write_text(slot.buffers[0], text);
@@ -4248,6 +4252,152 @@ void write_u32(void* base, std::size_t offset, uint32_t value) noexcept
     std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
 }
 
+struct PauseVisibilityCall {
+    GameUiRuntime* runtime;
+    bool open = false;
+};
+
+void pause_visibility_thunk(void* user) noexcept
+{
+    auto& call = *static_cast<PauseVisibilityCall*>(user);
+    if (call.runtime->game.pause_is_open) {
+        call.open = call.runtime->game.pause_is_open();
+        return;
+    }
+    if (!call.runtime->image_base)
+        return;
+    const auto* const manager = reinterpret_cast<const uint8_t*>(
+        static_cast<uintptr_t>(call.runtime->image_base + 0x0999ABD8u));
+    uint16_t count = 0u;
+    std::memcpy(&count, manager + 0x28u, sizeof(count));
+    const auto* const entries = static_cast<const uint8_t*>(read_pointer(manager, 0x20u));
+    if (!entries || count > 512u)
+        return;
+    for (uint16_t i = 0u; i < count; ++i) {
+        const auto* const entry = entries + static_cast<std::size_t>(i) * 0x10u;
+        if (read_u32(entry, 0u) != 0x01C46AD2u)
+            continue;
+        const void* const component = read_pointer(entry, 8u);
+        if (!component)
+            return;
+        // Live 1.0.2.1 visibility predicate at 0x052295A0.
+        uint16_t hidden = 0u;
+        std::memcpy(&hidden, static_cast<const uint8_t*>(component) + 0x20u, sizeof(hidden));
+        const uint32_t visibility = read_u32(component, 0x1Cu);
+        call.open = read_u8(component, 0x22u) == 2u && hidden == 0u &&
+                    ((visibility & 2u) != 0u || (visibility & 1u) == 0u);
+        return;
+    }
+}
+
+bool pause_is_open(GameUiRuntime& runtime) noexcept
+{
+    PauseVisibilityCall call{&runtime};
+    return !invoke_guarded(pause_visibility_thunk, &call).faulted && call.open;
+}
+
+struct PauseHighlightCall {
+    GameUiRuntime* runtime;
+    void* widget;
+};
+
+void pause_clear_highlight_thunk(void* user) noexcept
+{
+    const auto& call = *static_cast<PauseHighlightCall*>(user);
+    if (!call.widget || read_pointer(call.widget, 0u) != reinterpret_cast<void*>(
+            static_cast<uintptr_t>(call.runtime->image_base + pause_row_vtable_rva)))
+        return;
+    // The title sets this latch with lock or at 0x0059121E.
+#ifdef _WIN32
+    auto* const flags = reinterpret_cast<volatile LONG*>(
+        static_cast<uint8_t*>(call.widget) + 0x148u);
+    (void)InterlockedAnd(flags, ~static_cast<LONG>(0x2000u));
+#else
+    write_u32(call.widget, 0x148u, read_u32(call.widget, 0x148u) & ~uint32_t{0x2000u});
+#endif
+}
+
+void pause_clear_highlight(GameUiRuntime& runtime, void* widget) noexcept
+{
+    PauseHighlightCall call{&runtime, widget};
+    (void)invoke_guarded(pause_clear_highlight_thunk, &call);
+}
+
+// Caller holds pause_mutex. Clear every clone, including those whose FocusLost
+// was delivered to the stock Settings widget instead.
+void pause_clear_focus(GameUiRuntime& runtime, bool closing, void* keep_widget = nullptr) noexcept
+{
+    runtime.pause_focused = -1;
+    runtime.pause_focus_live = false;
+    for (auto& row : runtime.pause_rows) {
+        if (row.widget != keep_widget)
+            pause_clear_highlight(runtime, row.widget);
+        if (closing) {
+            row.widget = nullptr;
+            row.custom_page_active = false;
+        }
+    }
+    if (closing) {
+        runtime.pause_open = false;
+        runtime.pause_router = nullptr;
+        runtime.pause_router_counts.fill(0u);
+    }
+}
+
+struct PauseRouteScope {
+    static thread_local void* current;
+    void* previous;
+    explicit PauseRouteScope(void* router) noexcept : previous(current) { current = router; }
+    ~PauseRouteScope() { current = previous; }
+};
+
+thread_local void* PauseRouteScope::current = nullptr;
+
+struct PauseRouterCall {
+    void* router;
+    std::array<uint32_t, 3> counts{};
+};
+
+void pause_router_thunk(void* user) noexcept
+{
+    auto& call = *static_cast<PauseRouterCall*>(user);
+    call.counts = {read_u32(call.router, 0x0Cu), read_u32(call.router, 0x1Cu),
+                   read_u32(call.router, 0x2Cu)};
+}
+
+bool pause_router_counts(void* router, std::array<uint32_t, 3>& counts) noexcept
+{
+    if (!router)
+        return false;
+    PauseRouterCall call{router};
+    if (invoke_guarded(pause_router_thunk, &call).faulted)
+        return false;
+    counts = call.counts;
+    return true;
+}
+
+struct PauseEventCall {
+    void* event;
+    void* vtable = nullptr;
+};
+
+void pause_event_thunk(void* user) noexcept
+{
+    auto& call = *static_cast<PauseEventCall*>(user);
+    if (call.event)
+        call.vtable = read_pointer(call.event, 0u);
+}
+
+uintptr_t pause_event_offset(GameUiRuntime& runtime, void* event) noexcept
+{
+    PauseEventCall call{event};
+    if (invoke_guarded(pause_event_thunk, &call).faulted || !call.vtable)
+        return ~uintptr_t{0};
+    const auto address = reinterpret_cast<uintptr_t>(call.vtable);
+    const auto base = static_cast<uintptr_t>(runtime.image_base);
+    return address >= base ? address - base : ~uintptr_t{0};
+}
+
 vise_status_t pause_row_add_impl(
     GameUiRuntime& runtime, const char* label, uint32_t* out_id) noexcept
 {
@@ -4296,8 +4446,9 @@ vise_status_t pause_row_add_impl(
     free_slot->id = id;
     free_slot->label = label_hash;
     free_slot->order = 0;
-    free_slot->icon = VISE_PAUSE_ICON_DEFAULT;
+    free_slot->quit_icon = false;
     free_slot->button = button_hash;
+    free_slot->icon_index = 5u;
     free_slot->body = text;
     free_slot->widget = nullptr;
     free_slot->page = 0u;
@@ -4322,6 +4473,7 @@ vise_status_t pause_row_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
         for (std::size_t i = 0; i < runtime.pause_rows.size(); ++i) {
             auto& row = runtime.pause_rows[i];
             if (row.active && !row.plugin_owned && row.id == id) {
+                pause_clear_highlight(runtime, row.widget);
                 page = row.page;
                 row.page = 0u;
                 row.active = false;
@@ -4334,8 +4486,10 @@ vise_status_t pause_row_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
                 break;
             }
         }
-        if (index >= 0 && runtime.pause_focused == index)
+        if (index >= 0 && runtime.pause_focused == index) {
             runtime.pause_focused = -1;
+            runtime.pause_focus_live = false;
+        }
     }
     if (index < 0)
         return VISE_ERR_NOT_FOUND;
@@ -4801,13 +4955,16 @@ bool find_text_with_hash(
 }
 
 void set_text_hashes(
-    GameUiRuntime& runtime, void* node, uint32_t hash, std::size_t depth) noexcept
+    GameUiRuntime& runtime, void* node, uint32_t hash, std::size_t depth,
+    void* source) noexcept
 {
     if (!node || depth > 8u)
         return;
     const bool text = widget_class_is(runtime, node, settings_text_vtable_rva) ||
                       widget_class_is(runtime, node, settings_text_derived_vtable_rva);
-    if (text && read_u32(node, pause_row_text_label_offset) == pause_settings_label) {
+    void* source_text = nullptr;
+    if (text && find_text_with_hash(runtime, source,
+            read_u32(node, pause_row_text_label_offset), 0u, &source_text)) {
         write_u32(node, pause_row_text_label_offset, hash);
         std::memset(static_cast<uint8_t*>(node) + pause_row_text_resolved_offset, 0,
                     sizeof(void*));
@@ -4820,36 +4977,18 @@ void set_text_hashes(
         return;
     auto* const children = static_cast<void* const*>(array);
     for (uint32_t i = 0; i < count; ++i)
-        set_text_hashes(runtime, children[i], hash, depth + 1u);
+        set_text_hashes(runtime, children[i], hash, depth + 1u, source);
 }
 
-struct PauseIconTextures { uint32_t normal, focused; };
-constexpr PauseIconTextures pause_icon_textures[] = {
-    {0u, 0u},
-    {0xEEEF2841u, 0xB832F9A3u}, // Settings
-    {0x54853F96u, 0xFB7201DBu}, // Map
-    {0x49F450F8u, 0x93D02962u}, // Game
-    {0xFC40FF6Eu, 0x803C5B31u}, // Store
-    {0xBC3F3895u, 0xC07F5D37u}, // Help
-    {0x22160851u, 0x4FAF39EFu}, // Photo Studio
-    {0x0BC80642u, 0xBD1D2485u}, // Quit
-};
-
-void set_pause_icon(GameUiRuntime& runtime, void* node, uint32_t icon, std::size_t depth) noexcept
+void set_pause_quit_icon(GameUiRuntime& runtime, void* node, std::size_t depth) noexcept
 {
-    if (!node || !icon || icon > VISE_PAUSE_ICON_QUIT || depth > 8u)
+    if (!node || depth > 8u)
         return;
     if (widget_class_is(runtime, node, pause_icon_vtable_rva)) {
         if (read_u64(node, pause_icon_texture_set_offset) == pause_icon_texture_set) {
             const auto hash = read_u32(node, pause_icon_texture_hash_offset);
-            for (const auto& textures : pause_icon_textures) {
-                if (hash == textures.normal && hash)
-                    write_u32(node, pause_icon_texture_hash_offset, pause_icon_textures[icon].normal);
-                else if (hash == textures.focused && hash)
-                    write_u32(node, pause_icon_texture_hash_offset, pause_icon_textures[icon].focused);
-                else continue;
-                return;
-            }
+            if (hash == 0xEEEF2841u) write_u32(node, pause_icon_texture_hash_offset, 0x0BC80642u);
+            else if (hash == 0xB832F9A3u) write_u32(node, pause_icon_texture_hash_offset, 0xBD1D2485u);
         }
         return;
     }
@@ -4860,7 +4999,7 @@ void set_pause_icon(GameUiRuntime& runtime, void* node, uint32_t icon, std::size
     if (!children || !count || count > widget_children_limit)
         return;
     for (uint32_t i = 0; i < count; ++i)
-        set_pause_icon(runtime, children[i], icon, depth + 1u);
+        set_pause_quit_icon(runtime, children[i], depth + 1u);
 }
 
 struct OrderedPauseRows {
@@ -4890,6 +5029,8 @@ struct AttachWalk {
     std::size_t nodes = 0u;
     bool found_pause_list = false;
     std::array<uint32_t, pause_max_rows> labels{};
+    std::array<uint32_t, pause_max_rows> icon_indexes{};
+    std::array<bool, pause_max_rows> quit_icons{};
     std::size_t label_count = 0u;
 };
 
@@ -4924,29 +5065,31 @@ void attach_walk(AttachWalk& walk, void* node, std::size_t depth) noexcept
         if (find_text_with_hash(*walk.runtime, rows[5], pause_settings_label, 0u,
                                 &label_widget)) {
             walk.found_pause_list = true;
+            {
+                std::lock_guard<std::mutex> guard(walk.runtime->pause_mutex);
+                pause_clear_focus(*walk.runtime, true);
+            }
             std::size_t assigned = 0u;
             const std::size_t capped_rows = std::min(row_count, rows.size());
             for (std::size_t i = 6u;
                  i < capped_rows && assigned < walk.label_count; ++i, ++assigned) {
                 void* const row = rows[i];
-                set_text_hashes(*walk.runtime, row, walk.labels[assigned], 0u);
-                uint32_t icon = VISE_PAUSE_ICON_DEFAULT;
-                {
-                    std::lock_guard<std::mutex> guard(walk.runtime->pause_mutex);
-                    for (auto& entry : walk.runtime->pause_rows) {
-                        if (entry.active && entry.label == walk.labels[assigned]) {
-                            entry.widget = row;
-                            icon = entry.icon;
-                            break;
-                        }
+                set_text_hashes(*walk.runtime, row, walk.labels[assigned], 0u,
+                                rows[walk.icon_indexes[assigned]]);
+                pause_clear_highlight(*walk.runtime, row);
+                std::lock_guard<std::mutex> guard(walk.runtime->pause_mutex);
+                for (auto& entry : walk.runtime->pause_rows) {
+                    if (entry.active && entry.label == walk.labels[assigned]) {
+                        entry.widget = row;
+                        break;
                     }
                 }
-                set_pause_icon(*walk.runtime, row, icon, 0u);
+                if (walk.quit_icons[assigned])
+                    set_pause_quit_icon(*walk.runtime, row, 0u);
             }
             {
                 std::lock_guard<std::mutex> guard(walk.runtime->pause_mutex);
                 walk.runtime->pause_focused = -1;
-                walk.runtime->pause_widgets = rows;
             }
         }
     }
@@ -5021,11 +5164,11 @@ bool push_settings_row(GameUiRuntime& runtime, void* section, void* row) noexcep
 
 struct PauseInsertCall {
     GameUiRuntime* runtime = nullptr;
-    void* source = nullptr;
     void* settings = nullptr;
-    std::array<uint32_t, pause_max_rows> ids{};
     std::size_t wanted = 0u;
-    bool failed = false;
+    void* element = nullptr;
+    std::array<uint32_t, pause_max_rows> ids{};
+    std::array<uint32_t, pause_max_rows> icon_indexes{};
 };
 
 struct PauseSourceName {
@@ -5047,8 +5190,8 @@ PauseSourceName pause_source_name(void* row) noexcept
         if ((read_u8(node, 0x1au) & 0x20u) == 0u)
             return {};
         auto* const bytes = static_cast<char*>(read_pointer(node, 0x50u));
-        const uint32_t size = read_u32(node, 0x58u);
-        const uint32_t capacity = read_u32(node, 0x5cu);
+        const auto size = read_u32(node, 0x58u);
+        const auto capacity = read_u32(node, 0x5cu);
         if (!bytes || size < 2u || size > 256u || bytes[size - 1u] != '\0')
             return {};
         return {bytes, size, capacity};
@@ -5056,81 +5199,44 @@ PauseSourceName pause_source_name(void* row) noexcept
     return {};
 }
 
-uint32_t pause_name_hash(const char* name, std::size_t size) noexcept
+void rename_pause_clone(void* source, void* copy, uint32_t id, std::size_t slot) noexcept
 {
-    uint32_t hash = 0u;
-    for (std::size_t i = 0; i < size && name[i] != '\0'; ++i) {
-        const auto byte = static_cast<uint8_t>(name[i]);
-        if (byte >= 0x80u)
-            return 0u;
-        hash += byte;
-        hash += hash << 10u;
-        hash ^= hash >> 6u;
-    }
-    hash += hash << 3u;
-    hash ^= hash >> 11u;
-    return hash + (hash << 15u);
+    const auto original = pause_source_name(source);
+    const auto copied = pause_source_name(copy);
+    constexpr char prefix[] = "PREFAB_List_Item_";
+    if (!original.bytes || !copied.bytes || original.bytes == copied.bytes ||
+        original.size != copied.size || copied.capacity < copied.size ||
+        original.size <= sizeof(prefix) + 1u ||
+        std::memcmp(original.bytes, prefix, sizeof(prefix) - 1u) != 0 ||
+        std::memcmp(original.bytes, copied.bytes, original.size) != 0)
+        return;
+    const auto room = std::min<std::size_t>(8u, original.size - sizeof(prefix) - 1u);
+    char suffix[9]{};
+    std::snprintf(suffix, sizeof(suffix), "%08X", id);
+    const auto start = original.size - 2u - room;
+    std::memcpy(copied.bytes + start, suffix + 8u - room, room);
+    if (room < 8u)
+        copied.bytes[original.size - 3u] = static_cast<char>('0' + slot);
 }
 
 void pause_insert_thunk(void* user) noexcept
 {
     auto& call = *static_cast<PauseInsertCall*>(user);
     if (!call.runtime || !call.runtime->game.pause_copy_element ||
-        !call.runtime->game.pause_insert_after) {
-        call.failed = true;
+        !call.runtime->game.pause_insert_after)
         return;
-    }
-    const PauseSourceName original_name = pause_source_name(call.settings);
-    constexpr char settings_name[] = "PREFAB_List_Item_Settings";
-    if (!original_name.bytes || original_name.size != sizeof(settings_name) + 1u ||
-        std::memcmp(original_name.bytes, settings_name, sizeof(settings_name)) != 0) {
-        call.failed = true;
-        return;
-    }
-    std::array<uint32_t, source_rows_before_settings + 1u + pause_max_rows> hashes{};
-    for (std::size_t i = 0; i <= source_rows_before_settings; ++i) {
-        const PauseSourceName name = pause_source_name(source_child_at(call.source, uint32_t(i)));
-        if (!name.bytes) {
-            call.failed = true;
-            return;
-        }
-        hashes[i] = pause_name_hash(name.bytes, name.size);
-        if (hashes[i] == 0u) {
-            call.failed = true;
-            return;
-        }
-    }
-    std::array<std::array<char, sizeof(settings_name) + 1u>, pause_max_rows> names{};
-    for (std::size_t i = 0; i < call.wanted; ++i) {
-        std::memcpy(names[i].data(), original_name.bytes, original_name.size);
-        // The game builds focus paths from case-sensitive widget names. Keep the
-        // copied buffer's size and terminators while making each row name unique.
-        char suffix[9]{};
-        std::snprintf(suffix, sizeof(suffix), "%08X", call.ids[i]);
-        std::memcpy(names[i].data() + sizeof(settings_name) - 9u, suffix, 8u);
-        const uint32_t hash = pause_name_hash(names[i].data(), names[i].size());
-        const auto end = hashes.begin() + source_rows_before_settings + 1u + i;
-        if (!hash || std::find(hashes.begin(), end, hash) != end) {
-            call.failed = true;
-            return;
-        }
-        *end = hash;
-    }
     void* previous = call.settings;
-    for (std::size_t i = 0; i < call.wanted && call.settings && previous; ++i) {
-        void* const copy = call.runtime->game.pause_copy_element(call.settings);
-        if (!copy) {
-            call.failed = true;
+    std::array<void*, pause_max_rows> sources{};
+    const std::size_t wanted = std::min(call.wanted, sources.size());
+    for (std::size_t i = 0u; i < wanted; ++i)
+        sources[i] = source_child_at(call.element, call.icon_indexes[i]);
+    for (std::size_t i = 0; i < wanted && call.settings && previous; ++i) {
+        if (!sources[i])
             break;
-        }
-        const PauseSourceName name = pause_source_name(copy);
-        if (!name.bytes || name.bytes == original_name.bytes ||
-            name.size != original_name.size || name.capacity < name.size ||
-            std::memcmp(name.bytes, original_name.bytes, name.size) != 0) {
-            call.failed = true;
+        void* const copy = call.runtime->game.pause_copy_element(sources[i]);
+        if (!copy)
             break;
-        }
-        std::memcpy(name.bytes, names[i].data(), name.size);
+        rename_pause_clone(sources[i], copy, call.ids[i], i);
         call.runtime->game.pause_insert_after(copy, previous);
         previous = copy;
     }
@@ -5226,6 +5332,20 @@ bool phone_cell_args(void* cell, uint64_t* args, uint32_t count) noexcept
     for (uint32_t i = 0; i < count; ++i)
         args[i] = array[i];
     return true;
+}
+
+// The pager Accept is one gesture. Callers that already hold phone_mutex
+// use the locked form; the other closes it itself.
+void phone_pager_gesture_close_locked(GameUiRuntime& runtime) noexcept
+{
+    runtime.phone_pager_gesture_open = false;
+    runtime.phone_pager_gesture_record = nullptr;
+}
+
+void phone_pager_gesture_close(GameUiRuntime& runtime) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    phone_pager_gesture_close_locked(runtime);
 }
 
 struct PhoneStoreCall {
@@ -5403,6 +5523,9 @@ void phone_rows_notified(GameUiRuntime& runtime, uint64_t field) noexcept;
 void phone_call_on_register(GameUiRuntime& runtime, uint64_t object) noexcept;
 void phone_call_on_unregister(GameUiRuntime& runtime, uint64_t object) noexcept;
 bool phone_call_field_written(GameUiRuntime& runtime, uint64_t call_screen, uint64_t field) noexcept;
+uint32_t arm_callable_call_locked(GameUiRuntime& runtime, GameUiRuntime::PhoneContact& entry) noexcept;
+uint32_t ensure_callable_call_locked(GameUiRuntime& runtime, GameUiRuntime::PhoneContact& entry) noexcept;
+vise_status_t VISE_CALL api_phone_call_end(void* ctx, uint32_t id) noexcept;
 
 void phone_lifecycle_clear_overlay_locked(GameUiRuntime::PhoneLifecycle& lc) noexcept
 {
@@ -5547,6 +5670,7 @@ void phone_register_checked(void* user)
         phone_labels_forget();
         std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
         call.runtime->phone_focus = {};
+        phone_pager_gesture_close_locked(*call.runtime);
         {
             const uint32_t keep_page = call.runtime->phone_pages.page_index;
             call.runtime->phone_pages = {};
@@ -5594,6 +5718,7 @@ void phone_unregister_checked(void* user)
     phone_labels_forget();
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
     call.runtime->phone_focus = {};
+    phone_pager_gesture_close_locked(*call.runtime);
     {
         const uint32_t keep_page = call.runtime->phone_pages.page_index;
         call.runtime->phone_pages = {};
@@ -5692,6 +5817,7 @@ void phone_cleared_checked(void* user)
     phone_lifecycle_on_grid_clear(*call.runtime);
     restore_phone_focus(*call.runtime, home);
     std::lock_guard<std::mutex> guard(call.runtime->phone_mutex);
+    phone_pager_gesture_close_locked(*call.runtime);
     {
         const uint32_t keep_page = call.runtime->phone_pages.page_index;
         call.runtime->phone_pages = {};
@@ -6501,10 +6627,23 @@ void phone_queue_launch(GameUiRuntime::PhoneApp& app) noexcept
 void phone_event_checked(void* user)
 {
     const auto& call = *static_cast<PhoneEventCall*>(user);
+    // phone_sync_live_page notifies the focused label after the new page is
+    // committed. That notify can pump the Accept that is still on the queue,
+    // and the nested call would advance a second time. One tap is one page.
+    struct EventDepth {
+        int& depth;
+        explicit EventDepth(int& value) noexcept : depth(value) { ++depth; }
+        ~EventDepth() noexcept { --depth; }
+        EventDepth(const EventDepth&) = delete;
+        EventDepth& operator=(const EventDepth&) = delete;
+    };
+    thread_local int depth = 0;
+    EventDepth depth_guard(depth);
+
     auto& runtime = call.runtime;
     const uint64_t home = runtime.phone_home.load(std::memory_order_acquire);
     const auto notify = runtime.game.phone_notify_field;
-    if (!home || !notify)
+    if (!home || !notify || !call.event)
         return;
 
     // Peek copied the queue record to script storage. Clearing the type there
@@ -6513,9 +6652,18 @@ void phone_event_checked(void* user)
     std::memcpy(event, call.event, sizeof(event));
     const uint32_t type = event[0];
     const uint32_t parameter = event[2];
+    if (depth > 1) {
+        if (type == phone_event_select && parameter == phone_event_launch) {
+            const uint32_t ignored_type = 0u;
+            std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
+        }
+        return;
+    }
+
     uint8_t inputs = 0u;
     if (!phone_read(home + phone_field_enable_inputs, inputs) || inputs != 1u ||
         parameter == phone_event_exit) {
+        phone_pager_gesture_close(runtime);
         restore_phone_focus(runtime, home);
         return;
     }
@@ -6523,13 +6671,23 @@ void phone_event_checked(void* user)
     if (type == phone_event_select && parameter == phone_event_launch) {
         uint32_t next_page = 0u;
         bool advance_page = false;
+        bool repeat_gesture = false;
         {
             std::lock_guard<std::mutex> guard(runtime.phone_mutex);
             if (runtime.phone_focus.id == phone_pager_app_id && runtime.phone_pages.paged &&
                 runtime.phone_pages.page_count >= 2u) {
-                next_page = (runtime.phone_pages.page_index + 1u) % runtime.phone_pages.page_count;
-                advance_page = true;
+                // The script record is one slot. A second copy of this Accept
+                // (press and release, or the queue copied again) is not a new tap.
+                if (runtime.phone_pager_gesture_open &&
+                    runtime.phone_pager_gesture_record == call.event) {
+                    repeat_gesture = true;
+                } else {
+                    next_page =
+                        (runtime.phone_pages.page_index + 1u) % runtime.phone_pages.page_count;
+                    advance_page = true;
+                }
             } else {
+                phone_pager_gesture_close_locked(runtime);
                 for (auto& app : runtime.phone_apps) {
                     if (app.active && app.added && app.id == runtime.phone_focus.id) {
                         // A clone's launch goes on to the script, which opens the
@@ -6545,13 +6703,24 @@ void phone_event_checked(void* user)
                 return;
             }
         }
-        if (advance_page) {
+        if (repeat_gesture || advance_page) {
             const uint32_t ignored_type = 0u;
             std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
-            (void)phone_sync_live_page(runtime, home, next_page, 0u, call.holds_ui_lock);
+        }
+        if (advance_page &&
+            phone_sync_live_page(runtime, home, next_page, 0u, call.holds_ui_lock)) {
+            std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+            runtime.phone_pager_gesture_open = true;
+            runtime.phone_pager_gesture_record = call.event;
         }
         return;
     }
+
+    // A consumed record (type already cleared) is not a new gesture boundary.
+    // Focus, Back, and any other live event are.
+    if (type == 0u)
+        return;
+    phone_pager_gesture_close(runtime);
 
     if (type != phone_event_focus_lost && type != phone_event_focus)
         return;
@@ -7756,6 +7925,7 @@ vise_status_t phone_app_remove_impl(GameUiRuntime& runtime, uint32_t id) noexcep
     return VISE_OK;
 }
 
+constexpr uint64_t contacts_main_list_field = 0x38u; // object header + VM field 0x30 (_contactsDataList)
 constexpr uint64_t contacts_all_list_field = 0x40u;  // object header + VM field 0x38 (_allContactsDataList)
 constexpr uint64_t contacts_item_source_field = 0x78u; // object header + VM field 0x70 (_itemSourceAllContactsList)
 constexpr uint64_t contacts_screen_field = 0x10u;
@@ -7997,18 +8167,16 @@ struct PhoneContactList {
     uint32_t count = 0u;
     uint32_t changes = 0u;
     uint32_t room = 0u;
+    uint64_t field_offset = 0u;
 };
 
-bool read_phone_contacts_list(uint64_t object, PhoneContactList& list) noexcept
+bool read_phone_contact_vm_list(uint64_t object, uint64_t field_offset, PhoneContactList& list) noexcept
 {
-    uint32_t screen = 0u;
-    uint8_t sheet_open = 0u;
-    if (!object || !phone_read(object + contacts_screen_field, screen) ||
-        screen != phone_contacts_all_screen ||
-        !phone_read(object + contacts_all_sheet_field, sheet_open) || sheet_open != 0u)
+    list = {};
+    list.field_offset = field_offset;
+    if (!object || field_offset == 0u)
         return false;
-
-    list.field = object + contacts_all_list_field;
+    list.field = object + field_offset;
     uint32_t length = 0u;
     uint32_t wrapper_flags = 0u;
     return phone_read(list.field, list.list) && list.list &&
@@ -8021,6 +8189,32 @@ bool read_phone_contacts_list(uint64_t object, PhoneContactList& list) noexcept
            phone_read(list.storage + 0x20u, list.wrapper_class) && list.wrapper_class &&
            phone_read(list.wrapper_class + 0x6Cu, wrapper_flags) &&
            (wrapper_flags & 0x405Cu) == 0u;
+}
+
+bool read_phone_contacts_list(uint64_t object, PhoneContactList& list) noexcept
+{
+    uint32_t screen = 0u;
+    uint8_t sheet_open = 0u;
+    if (!object || !phone_read(object + contacts_screen_field, screen) ||
+        screen != phone_contacts_all_screen ||
+        !phone_read(object + contacts_all_sheet_field, sheet_open) || sheet_open != 0u)
+        return false;
+    return read_phone_contact_vm_list(object, contacts_all_list_field, list);
+}
+
+bool refresh_phone_contact_list(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list) noexcept
+{
+    const uint64_t object = phone_contacts_object(runtime, thread);
+    if (!object || list.field_offset == 0u)
+        return false;
+    if (list.field_offset == contacts_all_list_field) {
+        uint32_t screen = 0u;
+        uint8_t sheet = 0u;
+        if (!phone_read(object + contacts_screen_field, screen) || screen != phone_contacts_all_screen ||
+            !phone_read(object + contacts_all_sheet_field, sheet) || sheet != 0u)
+            return false;
+    }
+    return read_phone_contact_vm_list(object, list.field_offset, list);
 }
 
 struct PhoneContactRow {
@@ -8079,7 +8273,7 @@ bool grow_phone_contact_list(GameUiRuntime& runtime, uint32_t thread, PhoneConta
     const uint64_t element_class = list.wrapper_class;
     const uint64_t storage = reinterpret_cast<uint64_t>(runtime.game.phone_new_array(
         list.count, capacity, reinterpret_cast<void*>(element_class)));
-    if (!storage || !read_phone_contacts_list(phone_contacts_object(runtime, thread), list) ||
+    if (!storage || !refresh_phone_contact_list(runtime, thread, list) ||
         element_class != list.wrapper_class)
         return false;
     uint32_t length = 0u;
@@ -8116,7 +8310,7 @@ void append_phone_contact(GameUiRuntime& runtime, uint32_t thread, PhoneContactL
     const uint64_t wrapper_class = list.wrapper_class;
     void* wrapper = nullptr;
     if (!phone_new_object(runtime, reinterpret_cast<void*>(wrapper_class), wrapper) ||
-        !read_phone_contacts_list(phone_contacts_object(runtime, thread), list) ||
+        !refresh_phone_contact_list(runtime, thread, list) ||
         list.wrapper_class != wrapper_class || list.count != index || index >= list.room ||
         !phone_store_item(runtime, list.storage, index, wrapper))
         return;
@@ -8125,7 +8319,7 @@ void append_phone_contact(GameUiRuntime& runtime, uint32_t thread, PhoneContactL
     // The list keeps the wrapper rooted while the second allocation can collect.
     void* item = nullptr;
     if (!phone_new_object(runtime, reinterpret_cast<void*>(source.klass), item) ||
-        !read_phone_contacts_list(phone_contacts_object(runtime, thread), list) ||
+        !refresh_phone_contact_list(runtime, thread, list) ||
         list.wrapper_class != wrapper_class || list.count != index || index >= list.room)
         return;
     uint64_t rooted_wrapper = 0u;
@@ -8298,70 +8492,115 @@ void sync_contacts_item_source(
     report(runtime, line);
 }
 
-void update_phone_contacts(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list)
-{
+struct PhoneContactHit {
     PhoneContactRow source{};
+    PhoneContactRow row{};
+    uint32_t index = 0u;
+    bool present = false;
+    bool ours = false;
+    bool needs_refresh = false;
+};
+
+PhoneContactHit inspect_phone_contact(const PhoneContactList& list,
+                                      const GameUiRuntime::PhoneContact& entry) noexcept
+{
+    PhoneContactHit hit{};
     for (uint32_t i = 0u; i < list.count; ++i) {
         const auto row = phone_contact_row(list, i);
         if (row.object &&
             row.id - GameUiRuntime::first_phone_contact_id >= GameUiRuntime::phone_contact_id_count)
-            source = row;
+            hit.source = row;
     }
+    for (hit.index = 0u; hit.index < list.count; ++hit.index) {
+        hit.row = phone_contact_row(list, hit.index);
+        if (hit.row.object && hit.row.id == entry.id)
+            break;
+    }
+    hit.present = hit.index < list.count;
+    hit.ours = hit.present && hit.row.label_hash == entry.rendered_label_hash &&
+               entry.rendered_label_hash != 0u;
+    if (!entry.active || !hit.ours)
+        return hit;
+    uint64_t current_picture = 0u;
+    uint64_t stock_picture = 0x54632661C87478B8u;
+    phone_read(hit.row.object + 0x18u, current_picture);
+    if (hit.source.object)
+        phone_read(hit.source.object + 0x18u, stock_picture);
+    const uint64_t wanted_picture = entry.picture_key ? entry.picture_key : stock_picture;
+    hit.needs_refresh = hit.row.label_hash != entry.label_hash || current_picture != wanted_picture;
+    return hit;
+}
+
+void refresh_phone_contact_row(GameUiRuntime& runtime, uint32_t thread, PhoneContactList& list,
+                               const PhoneContactHit& hit, GameUiRuntime::PhoneContact& entry)
+{
+    uint64_t stock_picture = 0x54632661C87478B8u;
+    if (hit.source.object)
+        phone_read(hit.source.object + 0x18u, stock_picture);
+    const uint64_t wanted_picture = entry.picture_key ? entry.picture_key : stock_picture;
+    phone_write(hit.row.object + 0x10u, entry.label_hash);
+    phone_write(hit.row.object + 0x18u, wanted_picture);
+    entry.rendered_label_hash = entry.label_hash;
+    (void)phone_notify_field(runtime, hit.row.object + 0x10u);
+    if (refresh_phone_contact_list(runtime, thread, list)) {
+        const auto updated = phone_contact_row(list, hit.index);
+        if (updated.object && updated.id == entry.id)
+            (void)phone_notify_field(runtime, updated.object + 0x18u);
+    }
+}
+
+// One contact per call, applied to every list before the slot is cleared.
+// A missing main list is simply absent; the All Contacts list keeps its screen gate.
+void update_phone_contacts(GameUiRuntime& runtime, uint32_t thread, PhoneContactList* lists,
+                           uint32_t list_count)
+{
+    if (!lists || list_count == 0u)
+        return;
     for (auto& entry : runtime.phone_contacts) {
         if (!entry.id)
             continue;
-        uint32_t index = 0u;
-        PhoneContactRow row{};
-        for (; index < list.count; ++index) {
-            row = phone_contact_row(list, index);
-            if (row.object && row.id == entry.id)
-                break;
+        PhoneContactHit hits[2]{};
+        const uint32_t n = list_count > 2u ? 2u : list_count;
+        bool pending = false;
+        for (uint32_t li = 0u; li < n; ++li) {
+            hits[li] = inspect_phone_contact(lists[li], entry);
+            if (entry.active && (!hits[li].present || hits[li].needs_refresh))
+                pending = true;
         }
-        const bool ours = index < list.count && row.label_hash == entry.rendered_label_hash &&
-                          entry.rendered_label_hash != 0u;
         if (!entry.active) {
-            if (ours)
-                remove_phone_contact(runtime, list, index);
+            for (uint32_t li = 0u; li < n; ++li) {
+                if (hits[li].ours)
+                    remove_phone_contact(runtime, lists[li], hits[li].index);
+            }
             entry = {};
             return;
         }
-        if (index == list.count) {
-            if (source.object) {
-                append_phone_contact(runtime, thread, list, source, entry);
-            } else {
-                static std::atomic<uint32_t> last_empty{0xFFFFFFFFu};
-                if (last_empty.exchange(list.count) != list.count) {
-                    char line[140] = {};
-                    std::snprintf(line, sizeof(line),
-                                  "game ui phone: contacts list count=%u room=%u has no stock row template",
-                                  list.count, list.room);
-                    report(runtime, line);
+        if (!pending)
+            continue;
+        for (uint32_t li = 0u; li < n; ++li) {
+            auto& list = lists[li];
+            const auto& hit = hits[li];
+            if (!hit.present) {
+                if (hit.source.object) {
+                    append_phone_contact(runtime, thread, list, hit.source, entry);
+                } else {
+                    static std::atomic<uint64_t> last_empty{~0ull};
+                    const uint64_t key = (list.field_offset << 32u) | list.count;
+                    if (last_empty.exchange(key) != key) {
+                        char line[180] = {};
+                        std::snprintf(line, sizeof(line),
+                                      "game ui phone: contacts list field=0x%llX count=%u room=%u "
+                                      "has no stock row template",
+                                      static_cast<unsigned long long>(list.field_offset),
+                                      list.count, list.room);
+                        report(runtime, line);
+                    }
                 }
+            } else if (hit.needs_refresh) {
+                refresh_phone_contact_row(runtime, thread, list, hit, entry);
             }
-            return;
         }
-        if (!ours)
-            continue; // the stock list already owns this identifier
-
-        uint64_t current_picture = 0u;
-        uint64_t stock_picture = 0x54632661C87478B8u;
-        phone_read(row.object + 0x18u, current_picture);
-        if (source.object)
-            phone_read(source.object + 0x18u, stock_picture);
-        const uint64_t wanted_picture = entry.picture_key ? entry.picture_key : stock_picture;
-        if (row.label_hash != entry.label_hash || current_picture != wanted_picture) {
-            phone_write(row.object + 0x10u, entry.label_hash);
-            phone_write(row.object + 0x18u, wanted_picture);
-            entry.rendered_label_hash = entry.label_hash;
-            (void)phone_notify_field(runtime, row.object + 0x10u);
-            const auto refreshed = phone_contacts_object(runtime, thread);
-            if (read_phone_contacts_list(refreshed, list)) {
-                const auto updated = phone_contact_row(list, index);
-                if (updated.object && updated.id == entry.id)
-                    (void)phone_notify_field(runtime, updated.object + 0x18u);
-            }
-            return;
-        }
+        return;
     }
 }
 
@@ -8371,7 +8610,132 @@ struct PhoneContactPeek {
     uint64_t record = 0u;
     uint64_t result = 0u;
     PendingItemSourceReset pending_reset{};
+    uint32_t pending_call_id = 0u;
 };
+
+uint32_t phone_contact_thread(const GameUiRuntime& runtime) noexcept
+{
+    const bool has_direct = runtime.phone_contacts_obj.load(std::memory_order_acquire) != 0u;
+    if (!has_direct && runtime.game.phone_vm_thread_id &&
+        runtime.game.phone_vm_thread_id != &phone_vm_thread_id)
+        return runtime.game.phone_vm_thread_id();
+    return 0u;
+}
+
+uint32_t collect_phone_contact_lists(GameUiRuntime& runtime, uint32_t thread, PhoneContactList* out,
+                                     uint32_t cap) noexcept
+{
+    if (!out || cap == 0u)
+        return 0u;
+    const uint64_t object = phone_contacts_object(runtime, thread);
+    if (!object)
+        return 0u;
+    uint32_t count = 0u;
+    if (read_phone_contact_vm_list(object, contacts_main_list_field, out[count]))
+        ++count;
+    if (count < cap && read_phone_contacts_list(object, out[count]))
+        ++count;
+    return count;
+}
+
+GameUiRuntime::PhoneContact* active_phone_contact(GameUiRuntime& runtime, uint32_t id) noexcept
+{
+    if (id == 0u)
+        return nullptr;
+    for (auto& entry : runtime.phone_contacts) {
+        if (entry.active && entry.id == id)
+            return &entry;
+    }
+    return nullptr;
+}
+
+GameUiRuntime::PhoneContact* callable_on_row(GameUiRuntime& runtime, const PhoneContactList& list,
+                                             uint32_t index) noexcept
+{
+    if (index >= list.count)
+        return nullptr;
+    const auto row = phone_contact_row(list, index);
+    if (!row.object || row.label_hash == 0u)
+        return nullptr;
+    auto* const entry = active_phone_contact(runtime, row.id);
+    if (!entry || !entry->callable || entry->rendered_label_hash == 0u ||
+        row.label_hash != entry->rendered_label_hash)
+        return nullptr;
+    return entry;
+}
+
+bool contact_row_visible(const PhoneContactList* lists, uint32_t list_count,
+                         const GameUiRuntime::PhoneContact& entry) noexcept
+{
+    if (!lists || entry.rendered_label_hash == 0u)
+        return false;
+    for (uint32_t li = 0u; li < list_count; ++li) {
+        const auto& list = lists[li];
+        for (uint32_t i = 0u; i < list.count; ++i) {
+            const auto row = phone_contact_row(list, i);
+            if (row.object && row.id == entry.id && row.label_hash == entry.rendered_label_hash)
+                return true;
+        }
+    }
+    return false;
+}
+
+void queue_callable_event(GameUiRuntime::PhoneContact& entry, uint32_t kind, int32_t choice,
+                          uint32_t call_id) noexcept
+{
+    constexpr uint32_t cap = 4u;
+    if (entry.callable_event_count >= cap) {
+        entry.callable_event_head = (entry.callable_event_head + 1u) % cap;
+        entry.callable_event_count = cap - 1u;
+    }
+    const uint32_t slot = (entry.callable_event_head + entry.callable_event_count) % cap;
+    auto& ev = entry.callable_events[slot];
+    ev.kind = kind;
+    ev.choice = choice;
+    ev.call_id = call_id;
+    ++entry.callable_event_count;
+}
+
+void note_callable_call(PhoneContactPeek& call, GameUiRuntime::PhoneContact& entry,
+                        uint32_t kind) noexcept
+{
+    const uint32_t call_id = ensure_callable_call_locked(*call.runtime, entry);
+    queue_callable_event(entry, kind, -1, call_id);
+    if (call_id != 0u)
+        call.pending_call_id = call_id;
+}
+
+// The stock Contacts controller compares event+0x08 with the Call hash and then
+// indexes its own id array. Zero type, index, and hash before it can do that.
+bool consume_callable_call(PhoneContactPeek& call, const PhoneUiEvent& event,
+                           PhoneContactList* lists, uint32_t list_count) noexcept
+{
+    auto& runtime = *call.runtime;
+    GameUiRuntime::PhoneContact* target = nullptr;
+    for (uint32_t li = 0u; li < list_count && !target; ++li)
+        target = callable_on_row(runtime, lists[li], event.index);
+    if (!target && event.index >= 2u) {
+        const uint32_t shifted = event.index - 2u;
+        for (uint32_t li = 0u; li < list_count && !target; ++li)
+            target = callable_on_row(runtime, lists[li], shifted);
+    }
+    if (!target && runtime.phone_callable_selected != 0u) {
+        auto* const selected = active_phone_contact(runtime, runtime.phone_callable_selected);
+        if (selected && selected->callable)
+            target = selected;
+    }
+    if (!target)
+        return false;
+    phone_write(call.record, uint32_t{0});
+    phone_write(call.record + 4u, uint32_t{0});
+    phone_write(call.record + 8u, uint32_t{0});
+    note_callable_call(call, *target, VISE_GAMEUI_PHONE_CONTACT_EVENT_CALL);
+    char line[140] = {};
+    std::snprintf(line, sizeof(line), "game ui phone: callable call id=0x%08X index=%u",
+                  target->id, event.index);
+    report(runtime, line);
+    return true;
+}
 
 void read_phone_peek_args(void* user)
 {
@@ -8392,49 +8756,67 @@ void phone_contact_peek_checked(void* user)
     if (!phone_read(call.result, has_event) || has_event > 1u)
         return;
     PhoneUiEvent event{};
-    if (has_event) {
-        if (!phone_read(call.record, event))
-            return;
-        if (event.type != phone_event_select) {
-            const uint32_t maybe_ours = event.hash - GameUiRuntime::first_phone_contact_id;
-            if (maybe_ours < GameUiRuntime::phone_contact_id_count &&
-                runtime.published_phone_contacts[maybe_ours]) {
-                static std::atomic<uint64_t> last_ev{0u};
-                const uint64_t ev_key = (static_cast<uint64_t>(event.type) << 32u) | event.hash;
-                if (last_ev.exchange(ev_key) != ev_key) {
-                    char line[160] = {};
-                    std::snprintf(line, sizeof(line),
-                                  "game ui phone: contact event type=0x%08X index=%u hash=0x%08X",
-                                  event.type, event.index, event.hash);
-                    report(runtime, line);
-                }
-            }
-            return;
+    if (has_event && !phone_read(call.record, event))
+        return;
+
+    // Call is matched before a select, including a select whose hash is the Call
+    // button. An unmatched Call is left intact for the stock controller.
+    if (has_event && event.hash == phone_contact_call_hash) {
+        if (!runtime.phone_disabled.load(std::memory_order_acquire)) {
+            const uint32_t thread = phone_contact_thread(runtime);
+            PhoneContactList lists[2]{};
+            const uint32_t list_count = collect_phone_contact_lists(runtime, thread, lists, 2u);
+            (void)consume_callable_call(call, event, lists, list_count);
         }
+        return;
+    }
+
+    if (has_event && event.type != phone_event_select) {
+        const uint32_t maybe_ours = event.hash - GameUiRuntime::first_phone_contact_id;
+        if (maybe_ours < GameUiRuntime::phone_contact_id_count &&
+            runtime.published_phone_contacts[maybe_ours]) {
+            static std::atomic<uint64_t> last_ev{0u};
+            const uint64_t ev_key = (static_cast<uint64_t>(event.type) << 32u) | event.hash;
+            if (last_ev.exchange(ev_key) != ev_key) {
+                char line[160] = {};
+                std::snprintf(line, sizeof(line),
+                              "game ui phone: contact event type=0x%08X index=%u hash=0x%08X",
+                              event.type, event.index, event.hash);
+                report(runtime, line);
+            }
+        }
+        return;
     }
 
     // Preserve the queue's pop ownership even for a queued press on a row
     // whose mod has just unloaded. Published IDs are never reused.
     if (has_event) {
-        const uint32_t published = event.hash - GameUiRuntime::first_phone_contact_id;
-        if (published >= GameUiRuntime::phone_contact_id_count ||
-            !runtime.published_phone_contacts[published])
-            return;
-        phone_write(call.record, uint32_t{0});
+        auto* const active = active_phone_contact(runtime, event.hash);
+        if (active && active->callable) {
+            phone_write(call.record, uint32_t{0});
+            phone_write(call.record + 4u, uint32_t{0});
+        } else {
+            runtime.phone_callable_selected = 0u;
+            const uint32_t published = event.hash - GameUiRuntime::first_phone_contact_id;
+            if (published >= GameUiRuntime::phone_contact_id_count ||
+                !runtime.published_phone_contacts[published])
+                return;
+            phone_write(call.record, uint32_t{0});
+        }
     }
     if (runtime.phone_disabled.load(std::memory_order_acquire))
         return;
-    const bool has_direct = runtime.phone_contacts_obj.load(std::memory_order_acquire) != 0u;
-    const uint32_t thread =
-        (!has_direct && runtime.game.phone_vm_thread_id &&
-         runtime.game.phone_vm_thread_id != &phone_vm_thread_id)
-            ? runtime.game.phone_vm_thread_id()
-            : 0u;
+    const uint32_t thread = phone_contact_thread(runtime);
     const auto object = phone_contacts_object(runtime, thread);
     if (object == 0u)
         return;
-    PhoneContactList list{};
-    if (!read_phone_contacts_list(object, list)) {
+    PhoneContactList lists[2]{};
+    uint32_t list_count = 0u;
+    if (read_phone_contact_vm_list(object, contacts_main_list_field, lists[list_count]))
+        ++list_count;
+    if (list_count < 2u && read_phone_contacts_list(object, lists[list_count]))
+        ++list_count;
+    if (list_count == 0u) {
         uint32_t screen = 0u;
         uint8_t sheet = 0u;
         phone_read(object + contacts_screen_field, screen);
@@ -8464,7 +8846,7 @@ void phone_contact_peek_checked(void* user)
         return;
     }
     if (!has_event) {
-        update_phone_contacts(runtime, thread, list);
+        update_phone_contacts(runtime, thread, lists, list_count);
         const auto live_object = phone_contacts_object(runtime, thread);
         PhoneContactList synced_list{};
         if (live_object && read_phone_contacts_list(live_object, synced_list))
@@ -8472,25 +8854,20 @@ void phone_contact_peek_checked(void* user)
         return;
     }
 
-    const auto it = std::find_if(runtime.phone_contacts.begin(), runtime.phone_contacts.end(),
-                                 [&](const auto& entry) {
-                                     return entry.active && entry.id == event.hash;
-                                 });
-    if (it == runtime.phone_contacts.end())
+    auto* const it = active_phone_contact(runtime, event.hash);
+    if (!it)
         return;
-    auto row = phone_contact_row(list, event.index);
-    if (row.id != it->id || row.label_hash != it->rendered_label_hash) {
-        row = {};
-        for (uint32_t i = 0u; i < list.count; ++i) {
-            const auto cand = phone_contact_row(list, i);
-            if (cand.object && cand.id == it->id && cand.label_hash == it->rendered_label_hash) {
-                row = cand;
-                break;
-            }
-        }
+    if (!contact_row_visible(lists, list_count, *it))
+        return;
+    if (it->callable) {
+        runtime.phone_callable_selected = it->id;
+        note_callable_call(call, *it, VISE_GAMEUI_PHONE_CONTACT_EVENT_SELECT);
+        char line[140] = {};
+        std::snprintf(line, sizeof(line), "game ui phone: callable contact selected id=0x%08X index=%u",
+                      it->id, event.index);
+        report(runtime, line);
+        return;
     }
-    if (row.id != it->id || row.label_hash != it->rendered_label_hash)
-        return;
     if (it->pending_calls != UINT32_MAX)
         ++it->pending_calls;
     char line[140] = {};
@@ -9208,6 +9585,28 @@ vise_status_t VISE_CALL api_phone_contact_add(
     return VISE_OK;
 }
 
+uint32_t deactivate_phone_contact_locked(GameUiRuntime& runtime,
+                                          GameUiRuntime::PhoneContact& entry) noexcept
+{
+    uint32_t end_id = 0u;
+    if (entry.armed_call_id != 0u && entry.armed_call_id == runtime.phone_call.id)
+        end_id = entry.armed_call_id;
+    entry.armed_call_id = 0u;
+    entry.pending_calls = 0u;
+    entry.active = false;
+    if (runtime.phone_callable_selected == entry.id)
+        runtime.phone_callable_selected = 0u;
+    if (!entry.rendered_label_hash)
+        entry = {};
+    return end_id;
+}
+
+void end_callable_call(GameUiRuntime& runtime, uint32_t call_id) noexcept
+{
+    if (call_id != 0u)
+        (void)api_phone_call_end(&runtime, call_id);
+}
+
 vise_status_t VISE_CALL api_phone_contact_remove(void* ctx, uint32_t id) noexcept
 {
     if (!ctx || !id)
@@ -9215,17 +9614,22 @@ vise_status_t VISE_CALL api_phone_contact_remove(void* ctx, uint32_t id) noexcep
     auto& runtime = *static_cast<GameUiRuntime*>(ctx);
     if (!runtime.phone_contacts_ready.load(std::memory_order_acquire))
         return VISE_ERR_NOT_SUPPORTED;
-    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
-    for (auto& entry : runtime.phone_contacts) {
-        if (entry.id != id || !entry.active)
-            continue;
-        entry.pending_calls = 0u;
-        entry.active = false;
-        if (!entry.rendered_label_hash)
-            entry = {};
-        return VISE_OK;
+    uint32_t end_id = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        bool found = false;
+        for (auto& entry : runtime.phone_contacts) {
+            if (entry.id != id || !entry.active)
+                continue;
+            end_id = deactivate_phone_contact_locked(runtime, entry);
+            found = true;
+            break;
+        }
+        if (!found)
+            return VISE_ERR_NOT_FOUND;
     }
-    return VISE_ERR_NOT_FOUND;
+    end_callable_call(runtime, end_id);
+    return VISE_OK;
 }
 
 vise_status_t VISE_CALL api_phone_contact_poll(
@@ -9252,6 +9656,209 @@ vise_status_t VISE_CALL api_phone_contact_poll(
         return VISE_OK;
     }
     return VISE_ERR_NOT_FOUND;
+}
+
+void copy_contact_field(char* dest, std::size_t cap, const std::string& text) noexcept
+{
+    if (!dest || cap == 0u)
+        return;
+    const std::size_t n = text.size() < cap ? text.size() : cap - 1u;
+    if (n != 0u)
+        std::memcpy(dest, text.data(), n);
+    dest[n] = '\0';
+}
+
+bool read_contact_choices(const vise_gameui_phone_contact_opts_v1* opts,
+                          char out[VISE_GAMEUI_PHONE_CONTACT_MAX_CHOICES][64],
+                          uint32_t& out_count) noexcept
+{
+    out_count = 0u;
+    if (!opts || opts->size == 0u)
+        return true;
+    if (opts->choice_count > VISE_GAMEUI_PHONE_CONTACT_MAX_CHOICES)
+        return false;
+    if (opts->choice_count != 0u && !opts->choices)
+        return false;
+    for (uint32_t i = 0u; i < opts->choice_count; ++i) {
+        TextProbe probe{};
+        if (!probe_text(opts->choices[i], probe) || probe.length == 0u || probe.length >= 64u)
+            return false;
+        std::memcpy(out[i], probe.bytes.data(), probe.length);
+        out[i][probe.length] = '\0';
+    }
+    out_count = opts->choice_count;
+    return true;
+}
+
+vise_status_t VISE_CALL api_phone_contact_callable_add(
+    void* ctx,
+    uint32_t id,
+    const char* name,
+    const vise_gameui_phone_contact_opts_v1* opts,
+    uint32_t* out_id) noexcept
+{
+    if (!out_id)
+        return VISE_ERR_INVALID_ARG;
+    *out_id = 0u;
+    if (opts && opts->size != 0u && opts->size < sizeof(vise_gameui_phone_contact_opts_v1))
+        return VISE_ERR_INVALID_ARG;
+    std::string name_text;
+    std::string subtitle_text;
+    if (!ctx || !read_text(name, name_text) || name_text.empty())
+        return VISE_ERR_INVALID_ARG;
+    const char* subtitle = nullptr;
+    uint64_t icon_key = 0u;
+    int32_t arm_call = 1;
+    if (opts && opts->size != 0u) {
+        subtitle = opts->subtitle;
+        icon_key = opts->icon_key;
+        arm_call = opts->arm_call;
+    }
+    if (!read_text(subtitle, subtitle_text))
+        return VISE_ERR_INVALID_ARG;
+    char choices[VISE_GAMEUI_PHONE_CONTACT_MAX_CHOICES][64]{};
+    uint32_t choice_count = 0u;
+    if (!read_contact_choices(opts, choices, choice_count))
+        return VISE_ERR_INVALID_ARG;
+
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    if (!runtime.phone_contacts_ready.load(std::memory_order_acquire))
+        return VISE_ERR_NOT_SUPPORTED;
+    if (runtime.phone_disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    auto it = std::find_if(runtime.phone_contacts.begin(), runtime.phone_contacts.end(),
+                           [id](const auto& entry) {
+                               return entry.id == id && (id == 0u || entry.active);
+                           });
+    if (it == runtime.phone_contacts.end())
+        return id == 0u ? VISE_ERR_OUT_OF_MEMORY : VISE_ERR_NOT_FOUND;
+    if (id == 0u && runtime.next_phone_contact_id - GameUiRuntime::first_phone_contact_id >=
+                       GameUiRuntime::phone_contact_id_count)
+        return VISE_ERR_OUT_OF_MEMORY;
+    const uint32_t label = TextHook::instance().add(name_text);
+    if (!label)
+        return VISE_ERR_OUT_OF_MEMORY;
+    if (id == 0u)
+        it->id = runtime.next_phone_contact_id++;
+    it->label_hash = label;
+    it->picture_key = icon_key;
+    it->active = true;
+    it->callable = true;
+    it->arm_call = arm_call != 0;
+    it->choice_count = choice_count;
+    it->callable_event_head = 0u;
+    it->callable_event_count = 0u;
+    for (auto& ev : it->callable_events)
+        ev = {};
+    copy_contact_field(it->name, sizeof(it->name), name_text);
+    copy_contact_field(it->subtitle, sizeof(it->subtitle), subtitle_text);
+    std::memcpy(it->choices, choices, sizeof(it->choices));
+    *out_id = it->id;
+    {
+        char line[160] = {};
+        std::snprintf(line, sizeof(line),
+                      "game ui phone: callable contact registered id=0x%08X name=%s",
+                      it->id, name_text.c_str());
+        report(runtime, line);
+    }
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_contact_callable_remove(void* ctx, uint32_t id) noexcept
+{
+    if (!ctx || !id)
+        return VISE_ERR_INVALID_ARG;
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    if (!runtime.phone_contacts_ready.load(std::memory_order_acquire))
+        return VISE_ERR_NOT_SUPPORTED;
+    uint32_t end_id = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        auto* const entry = active_phone_contact(runtime, id);
+        if (!entry || !entry->callable)
+            return VISE_ERR_NOT_FOUND;
+        end_id = deactivate_phone_contact_locked(runtime, *entry);
+    }
+    end_callable_call(runtime, end_id);
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_contact_callable_clear(void* ctx) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    if (!runtime.phone_contacts_ready.load(std::memory_order_acquire))
+        return VISE_ERR_NOT_SUPPORTED;
+    uint32_t end_id = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        for (auto& entry : runtime.phone_contacts) {
+            if (!entry.active || !entry.callable)
+                continue;
+            const uint32_t ended = deactivate_phone_contact_locked(runtime, entry);
+            if (ended != 0u)
+                end_id = ended;
+        }
+    }
+    end_callable_call(runtime, end_id);
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_contact_callable_poll(
+    void* ctx, uint32_t id, vise_gameui_phone_contact_event_v1* out_event) noexcept
+{
+    if (!out_event)
+        return VISE_ERR_INVALID_ARG;
+    if (out_event->size != 0u && out_event->size < sizeof(vise_gameui_phone_contact_event_v1))
+        return VISE_ERR_INVALID_ARG;
+    if (!ctx || !id)
+        return VISE_ERR_INVALID_ARG;
+    out_event->size = static_cast<uint32_t>(sizeof(vise_gameui_phone_contact_event_v1));
+    out_event->kind = VISE_GAMEUI_PHONE_CONTACT_EVENT_NONE;
+    out_event->contact_id = id;
+    out_event->choice = -1;
+    out_event->call_id = 0u;
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    if (!runtime.phone_contacts_ready.load(std::memory_order_acquire))
+        return VISE_ERR_NOT_SUPPORTED;
+    if (runtime.phone_disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    auto* const entry = active_phone_contact(runtime, id);
+    if (!entry)
+        return VISE_ERR_NOT_FOUND;
+    if (entry->callable_event_count == 0u)
+        return VISE_OK;
+    const auto& ev = entry->callable_events[entry->callable_event_head];
+    out_event->kind = ev.kind;
+    out_event->choice = ev.choice;
+    out_event->call_id = ev.call_id;
+    entry->callable_event_head = (entry->callable_event_head + 1u) % 4u;
+    --entry->callable_event_count;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_contact_callable_choose(
+    void* ctx, uint32_t id, int32_t index) noexcept
+{
+    if (!ctx || !id)
+        return VISE_ERR_INVALID_ARG;
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    if (!runtime.phone_contacts_ready.load(std::memory_order_acquire))
+        return VISE_ERR_NOT_SUPPORTED;
+    if (runtime.phone_disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    auto* const entry = active_phone_contact(runtime, id);
+    if (!entry || !entry->callable)
+        return VISE_ERR_NOT_FOUND;
+    if (index < 0 || static_cast<uint32_t>(index) >= entry->choice_count)
+        return VISE_ERR_INVALID_ARG;
+    queue_callable_event(*entry, VISE_GAMEUI_PHONE_CONTACT_EVENT_CHOICE, index, entry->armed_call_id);
+    return VISE_OK;
 }
 
 vise_status_t VISE_CALL api_phone_reminder_add(
@@ -9916,6 +10523,64 @@ bool phone_call_picture_key_ok(GameUiRuntime& runtime, uint64_t key,
     return true;
 }
 
+uint32_t arm_callable_call_locked(GameUiRuntime& runtime, GameUiRuntime::PhoneContact& entry) noexcept
+{
+    if (!entry.arm_call || !entry.active || entry.label_hash == 0u)
+        return 0u;
+    if (!runtime.thread_ready || !runtime.thread_ready())
+        return 0u;
+    if (!runtime.phone_ready.load(std::memory_order_acquire) ||
+        runtime.phone_disabled.load(std::memory_order_acquire))
+        return 0u;
+    vise_status_t pic_err = VISE_OK;
+    if (!phone_call_picture_key_ok(runtime, entry.picture_key, pic_err))
+        return 0u;
+
+    uint32_t status_hash = 0u;
+    if (entry.subtitle[0] != '\0') {
+        status_hash = TextHook::instance().add(entry.subtitle);
+        if (status_hash == 0u)
+            return 0u;
+    }
+
+    uint32_t id = runtime.next_phone_call_id++;
+    if (id == 0u)
+        id = runtime.next_phone_call_id++;
+    const GameUiRuntime::PhoneCallState prev = runtime.phone_call;
+    GameUiRuntime::PhoneCallState next{};
+    next.id = id;
+    next.state = VISE_GAMEUI_PHONE_CALL_RINGING;
+    next.caller_label_hash = entry.label_hash;
+    next.status_label_hash = status_hash;
+    next.icon_key = entry.picture_key;
+    next.is_on_call = 0u;
+    if (prev.applied && runtime.phone_call_screen.load(std::memory_order_acquire) != 0u) {
+        next.saved_caller_valid = prev.saved_caller_valid;
+        next.saved_status_valid = prev.saved_status_valid;
+        next.saved_icon_valid = prev.saved_icon_valid;
+        next.saved_background_valid = prev.saved_background_valid;
+        next.saved_on_call_valid = prev.saved_on_call_valid;
+        next.saved_caller_label = prev.saved_caller_label;
+        next.saved_status_label = prev.saved_status_label;
+        next.saved_icon_key = prev.saved_icon_key;
+        next.saved_background_key = prev.saved_background_key;
+        next.saved_on_call = prev.saved_on_call;
+    }
+    runtime.phone_call = next;
+    phone_call_sync_atomics_locked(runtime);
+    entry.armed_call_id = id;
+    return id;
+}
+
+uint32_t ensure_callable_call_locked(GameUiRuntime& runtime, GameUiRuntime::PhoneContact& entry) noexcept
+{
+    if (!entry.arm_call)
+        return 0u;
+    if (entry.armed_call_id != 0u && entry.armed_call_id == runtime.phone_call.id)
+        return entry.armed_call_id;
+    return arm_callable_call_locked(runtime, entry);
+}
+
 vise_status_t phone_call_apply_live(
     GameUiRuntime& runtime,
     uint64_t screen,
@@ -10384,6 +11049,55 @@ vise_status_t VISE_CALL api_picture_load(
     if (!runtime)
         return VISE_ERR_INVALID_ARG;
     return picture_load_impl(*runtime, path, name, out_key);
+}
+
+uint64_t VISE_CALL api_picture_key(void*, const char* name) noexcept
+{
+    return name ? picture_key_for_name(name) : 0u;
+}
+
+vise_status_t VISE_CALL api_picture_source(void* ctx, uint64_t key, char* out, uint32_t cap) noexcept
+{
+    auto* runtime = static_cast<GameUiRuntime*>(ctx);
+    if (out && cap > 0u) out[0] = '\0';
+    if (!runtime || !out || cap == 0u)
+        return VISE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> guard(runtime->picture_mutex);
+    for (const auto& entry : runtime->pictures) {
+        if (entry.key != key || key == 0u || entry.path.empty())
+            continue;
+        if (entry.path.size() >= cap)
+            return VISE_ERR_INVALID_ARG;
+        std::memcpy(out, entry.path.c_str(), entry.path.size() + 1u);
+        return VISE_OK;
+    }
+    return VISE_ERR_NOT_SUPPORTED;
+}
+
+vise_status_t VISE_CALL api_prompt_show_for(
+    void* ctx, const char* text, uint32_t action, uint32_t* out_id) noexcept
+{
+    auto* runtime = static_cast<GameUiRuntime*>(ctx);
+    if (out_id) *out_id = 0u;
+    return runtime && action != 0u ? prompt_create_impl(*runtime, text, true, out_id, action)
+                                   : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_prompt_shown(void* ctx, uint32_t id, int32_t* out_shown) noexcept
+{
+    auto* runtime = static_cast<GameUiRuntime*>(ctx);
+    if (out_shown) *out_shown = 0;
+    if (!runtime || !out_shown || id == 0u)
+        return VISE_ERR_INVALID_ARG;
+    *out_shown = 0;
+    if (!prompt_usable(*runtime))
+        return VISE_ERR_UNAVAILABLE;
+    NativeCallContext call{};
+    call.push_i32(static_cast<int32_t>(id));
+    const auto result = invoke_native(*runtime, gameui_prompt_is_valid_hash, call);
+    if (result == VISE_OK)
+        *out_shown = call.return_u64(0) != 0u ? 1 : 0;
+    return result;
 }
 
 vise_status_t VISE_CALL api_picture_rgba(
@@ -10949,7 +11663,8 @@ vise_status_t text_key_release_impl(GameUiRuntime& runtime, uint32_t hash) noexc
     return TextHook::instance().release(hash) ? VISE_OK : VISE_ERR_NOT_FOUND;
 }
 
-vise_status_t text_set_impl(GameUiRuntime& runtime, uint32_t hash, const char* text) noexcept
+vise_status_t text_set_impl(
+    GameUiRuntime& runtime, uint32_t hash, const char* text, bool over_title = false) noexcept
 {
     if (hash == 0u || !text)
         return VISE_ERR_INVALID_ARG;
@@ -10959,7 +11674,8 @@ vise_status_t text_set_impl(GameUiRuntime& runtime, uint32_t hash, const char* t
     if (!runtime.text_ready.load(std::memory_order_acquire))
         return text_keys_unavailable(runtime);
     const bool game_thread = runtime.thread_ready && runtime.thread_ready();
-    switch (TextHook::instance().set(hash, words, runtime.game.text_exists, game_thread)) {
+    switch (TextHook::instance().set(hash, words, runtime.game.text_exists, game_thread,
+                                     over_title)) {
     case SetResult::ok:
         return VISE_OK;
     case SetResult::refused:
@@ -10995,6 +11711,67 @@ vise_status_t VISE_CALL api_text_set(void* ctx, uint32_t hash, const char* text)
 {
     auto* const runtime = static_cast<GameUiRuntime*>(ctx);
     return runtime ? text_set_impl(*runtime, hash, text) : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_text_override(void* ctx, uint32_t hash, const char* text) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    return runtime ? text_set_impl(*runtime, hash, text, true) : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_phone_select_watch(void* ctx, uint32_t hash, int32_t on) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || hash == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime->phone_event_symbols_ok)
+        return VISE_ERR_NOT_SUPPORTED;
+    std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+    auto& watches = runtime->phone_select_watches;
+    GameUiRuntime::PhoneSelectWatch* found = nullptr;
+    GameUiRuntime::PhoneSelectWatch* free_slot = nullptr;
+    for (auto& item : watches) {
+        if (item.holders != 0u && item.hash == hash)
+            found = &item;
+        else if (item.holders == 0u && !free_slot)
+            free_slot = &item;
+    }
+    if (on != 0) {
+        if (!found) {
+            if (!free_slot)
+                return VISE_ERR_OUT_OF_MEMORY;
+            *free_slot = GameUiRuntime::PhoneSelectWatch{hash, 0u, 0u};
+            found = free_slot;
+            runtime->phone_select_watch_count.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        ++found->holders;
+        return VISE_OK;
+    }
+    if (!found)
+        return VISE_ERR_NOT_FOUND;
+    if (--found->holders == 0u) {
+        *found = GameUiRuntime::PhoneSelectWatch{};
+        runtime->phone_select_watch_count.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_phone_select_poll(void* ctx, uint32_t hash, uint32_t* out_count) noexcept
+{
+    if (out_count)
+        *out_count = 0u;
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime || hash == 0u || !out_count)
+        return VISE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> guard(runtime->phone_mutex);
+    for (auto& item : runtime->phone_select_watches) {
+        if (item.holders != 0u && item.hash == hash) {
+            *out_count = item.count;
+            item.count = 0u;
+            return VISE_OK;
+        }
+    }
+    return VISE_ERR_NOT_FOUND;
 }
 
 vise_status_t VISE_CALL api_text_clear(void* ctx, uint32_t hash) noexcept
@@ -11158,6 +11935,8 @@ bool map_row_is_active_slot(GameUiRuntime& runtime, uint32_t category) noexcept
 // `key`, by unsigned compare; that entry's +8 when its key is `key`, else null.
 const uint8_t* title_style_search(const uint8_t* table, uint16_t count, uint32_t key) noexcept
 {
+    if (table == nullptr || count == 0u)
+        return nullptr;
     std::size_t first = 0u;
     std::size_t length = count;
     while (length > 0u) {
@@ -13654,6 +14433,28 @@ void map_rows_on_unregister(GameUiRuntime& runtime, void* cell) noexcept
     map_rows_reset_session_unlocked(runtime, true);
 }
 
+// Only these two stock prologues have a proven LMB 0.7.0 relay layout.
+bool symbol_lmb_relay_matches(const SymbolSpec& spec, const void* entry) noexcept
+{
+    if (spec.rva != 0x037580D0u && spec.rva != 0x023A7A20u)
+        return false;
+    const auto length = pattern_length(spec.pattern);
+    if (length != (spec.rva == 0x037580D0u ? 16u : 19u))
+        return false;
+    std::array<uint8_t, LmbRelay::max_prologue> expected{};
+    const char* cursor = spec.pattern;
+    for (std::size_t i = 0u; i < length; ++i) {
+        while (*cursor == ' ')
+            ++cursor;
+        if (!is_hex_digit(cursor[0]) || !is_hex_digit(cursor[1]))
+            return false;
+        expected[i] = static_cast<uint8_t>((hex_value(cursor[0]) << 4u) | hex_value(cursor[1]));
+        cursor += 2;
+    }
+    LmbRelay relay{};
+    return inspect_lmb_relay(entry, std::span(expected).first(length), relay);
+}
+
 bool verify_symbols(
     const SymbolSpec* specs,
     std::size_t count,
@@ -13672,10 +14473,10 @@ bool verify_symbols(
         const auto& spec = specs[i];
         const std::size_t length = pattern_length(spec.pattern);
         const uint64_t end = static_cast<uint64_t>(spec.rva) + length;
+        const auto* entry = reinterpret_cast<const void*>(
+            static_cast<uintptr_t>(image_base + spec.rva));
         if (length == 0u || length > 96u || end > image_size ||
-            !pattern_matches(reinterpret_cast<const void*>(
-                                 static_cast<uintptr_t>(image_base + spec.rva)),
-                             spec.pattern)) {
+            (!pattern_matches(entry, spec.pattern) && !symbol_lmb_relay_matches(spec, entry))) {
             ++missing;
         } else {
             ++verified;
@@ -14722,13 +15523,24 @@ extern "C" uint8_t VISE_CALL game_ui_picture_ready(const void* reference) noexce
 {
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
     if (runtime && runtime->picture_override.load(std::memory_order_acquire) && reference) {
-        uint64_t key = 0u;
-        std::memcpy(&key, static_cast<const uint8_t*>(reference) + 8u, sizeof(key));
+        struct PictureKeyRead {
+            const void* reference = nullptr;
+            uint64_t key = 0u;
+        } read{reference, 0u};
+        const bool faulted = invoke_guarded(
+                                 [](void* user) {
+                                     auto& pending = *static_cast<PictureKeyRead*>(user);
+                                     std::memcpy(&pending.key,
+                                                 static_cast<const uint8_t*>(pending.reference) + 8u,
+                                                 sizeof(pending.key));
+                                 },
+                                 &read)
+                                 .faulted;
         uint64_t picture_key = 0u;
         uint32_t hash = 0u;
         uint32_t width = 0u;
         uint32_t height = 0u;
-        if (find_override_picture(runtime, key, picture_key, hash, width, height))
+        if (!faulted && find_override_picture(runtime, read.key, picture_key, hash, width, height))
             return 1u;
     }
     const auto original = reinterpret_cast<ReadyFn>(
@@ -15439,9 +16251,14 @@ extern "C" void VISE_CALL game_ui_phone_text_created(void* cell, void*) noexcept
                         "game ui phone: the grid fill faulted");
 }
 
+namespace {
+bool phone_select_take(GameUiRuntime& runtime, void* event) noexcept;
+void phone_select_taken_reset(GameUiRuntime& runtime) noexcept;
+} // namespace
+
 extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) noexcept
 {
-    game_ui_map_rows_tick();
+    (void)invoke_guarded([](void*) { game_ui_map_rows_tick(); }, nullptr);
     auto& original = *static_cast<std::atomic<void*>*>(context);
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
     const bool contacts_ready =
@@ -15461,11 +16278,24 @@ extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) 
         return;
     if (events_ready && !runtime->phone_disabled.load(std::memory_order_acquire)) {
         uint64_t has_event = 0u;
-        if (phone_read(call.result, has_event) && has_event == 1u) {
-            PhoneEventCall ev_call{
-                *runtime, reinterpret_cast<void*>(static_cast<uintptr_t>(call.record)), false};
-            phone_detour_report(*runtime, invoke_guarded(phone_event_checked, &ev_call),
-                                "game ui phone: handling a home event faulted");
+        const bool got_event = phone_read(call.result, has_event);
+        void* const record = reinterpret_cast<void*>(static_cast<uintptr_t>(call.record));
+        if (got_event && has_event == 1u) {
+            // A row a mod watches (phone_select_watch) is taken before any
+            // other handling; the home's own events go on as before.
+            const bool taken =
+                runtime->phone_select_watch_count.load(std::memory_order_acquire) != 0u &&
+                phone_select_take(*runtime, record);
+            if (!taken) {
+                PhoneEventCall ev_call{*runtime, record, false};
+                phone_detour_report(*runtime, invoke_guarded(phone_event_checked, &ev_call),
+                                    "game ui phone: handling a home event faulted");
+            }
+        } else if (got_event) {
+            // The queue is empty. The next Accept, even in the same script
+            // record, is a new tap.
+            phone_pager_gesture_close(*runtime);
+            phone_select_taken_reset(*runtime);
         }
     }
     if (!contacts_ready)
@@ -15476,6 +16306,14 @@ extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) 
             return;
         phone_detour_report(*runtime, invoke_guarded(phone_contact_peek_checked, &call),
                             "game ui phone: the Contacts event bridge faulted");
+    }
+    if (call.pending_call_id != 0u &&
+        !runtime->phone_disabled.load(std::memory_order_acquire)) {
+        const uint64_t screen = phone_call_resolve_screen(*runtime);
+        if (screen != 0u) {
+            bool applied = false;
+            (void)phone_call_apply_live(*runtime, screen, call.pending_call_id, applied);
+        }
     }
     if (call.pending_reset.src_plus_8 != 0u &&
         !runtime->phone_disabled.load(std::memory_order_acquire) &&
@@ -15550,10 +16388,12 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
         runtime.phone_apps.fill({});
         runtime.phone_pages = {};
         runtime.phone_focus = {};
+        phone_pager_gesture_close_locked(runtime);
         runtime.phone_call = {};
         runtime.next_phone_call_id = GameUiRuntime::first_phone_call_id;
         runtime.next_phone_app_id = phone_first_app_id;
         runtime.next_phone_app_order = 1u;
+        runtime.phone_callable_selected = 0u;
     }
     phone_lifecycle_reset(runtime);
     g_phone_runtime.store(&runtime, std::memory_order_release);
@@ -15701,15 +16541,138 @@ void game_ui_set_phone_events_ready(GameUiRuntime& runtime, bool hooks_installed
     refresh_game_ui_status(runtime);
 }
 
+namespace {
+
+struct PhoneSelectTakeCall {
+    void* event = nullptr;
+    uint32_t type = 0u;
+    uint32_t parameter = 0u;
+    bool clear = false;
+};
+
+void phone_select_take_thunk(void* user)
+{
+    auto& call = *static_cast<PhoneSelectTakeCall*>(user);
+    if (call.clear) {
+        const uint32_t ignored_type = 0u;
+        std::memcpy(call.event, &ignored_type, sizeof(ignored_type));
+        return;
+    }
+    uint32_t event[3]{};
+    std::memcpy(event, call.event, sizeof(event));
+    call.type = event[0];
+    call.parameter = event[2];
+}
+
+// The queue is empty: the next press, even in the same script record, is new.
+void phone_select_taken_reset(GameUiRuntime& runtime) noexcept
+{
+    if (runtime.phone_select_watch_count.load(std::memory_order_acquire) == 0u)
+        return;
+    std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+    runtime.phone_select_taken_record = nullptr;
+    runtime.phone_select_taken_hash = 0u;
+}
+
+// Names the first few other events seen while a watch is set, so a mod author
+// can find a row's parameter in the log.
+struct PhoneEventWords {
+    void* event = nullptr;
+    uint32_t words[3]{}; // the record is {type, index, parameter}
+};
+
+void phone_event_words_thunk(void* user)
+{
+    auto& call = *static_cast<PhoneEventWords*>(user);
+    std::memcpy(call.words, call.event, sizeof(call.words));
+}
+
+void phone_select_name(GameUiRuntime& runtime, uint32_t channel, void* event) noexcept
+{
+    PhoneEventWords read{event};
+    if (invoke_guarded(phone_event_words_thunk, &read).faulted)
+        return;
+    const uint32_t type = read.words[0];
+    const uint32_t parameter = read.words[2];
+    const uint64_t key = (static_cast<uint64_t>(type ^ channel) << 32u) | parameter;
+    {
+        std::lock_guard<std::mutex> guard(runtime.phone_mutex);
+        for (std::size_t i = 0u; i < runtime.phone_select_seen_count; ++i) {
+            if (runtime.phone_select_seen[i] == key)
+                return;
+        }
+        if (runtime.phone_select_seen_count >= runtime.phone_select_seen.size())
+            return;
+        runtime.phone_select_seen[runtime.phone_select_seen_count++] = key;
+    }
+    char line[160] = {};
+    std::snprintf(line, sizeof(line),
+                  "game ui phone: channel 0x%08X event %08X %08X %08X is not watched",
+                  channel, read.words[0], read.words[1], read.words[2]);
+    report(runtime, line);
+}
+
+// A Select whose parameter a mod watches (phone_select_watch) is taken from
+// the script: its type is cleared in the script's copy, as the home bridge does
+// for its own tiles, and the press is counted. True when the event was taken.
+bool phone_select_take(GameUiRuntime& runtime, void* event) noexcept
+{
+    PhoneSelectTakeCall call{event};
+    if (invoke_guarded(phone_select_take_thunk, &call).faulted)
+        return false;
+    if (call.type != phone_event_select || call.parameter == 0u) {
+        phone_select_name(runtime, phone_event_channel, event);
+        return false;
+    }
+    {
+        std::unique_lock<std::mutex> guard(runtime.phone_mutex);
+        GameUiRuntime::PhoneSelectWatch* watch = nullptr;
+        for (auto& item : runtime.phone_select_watches) {
+            if (item.holders != 0u && item.hash == call.parameter) {
+                watch = &item;
+                break;
+            }
+        }
+        if (!watch) {
+            guard.unlock();
+            phone_select_name(runtime, phone_event_channel, event);
+            return false;
+        }
+        const bool again = runtime.phone_select_taken_record == event &&
+                           runtime.phone_select_taken_hash == call.parameter;
+        if (!again && watch->count < 0xFFFFu)
+            ++watch->count;
+        runtime.phone_select_taken_record = event;
+        runtime.phone_select_taken_hash = call.parameter;
+    }
+    call.clear = true;
+    return !invoke_guarded(phone_select_take_thunk, &call).faulted;
+}
+
+} // namespace
+
 extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* event) noexcept
 {
     using Peek = uint8_t (*)(uint32_t, void*);
     const auto original = reinterpret_cast<Peek>(
         g_phone_event_original.load(std::memory_order_acquire));
     const uint8_t present = original ? original(channel, event) : 0u;
-    if (!present || !event || channel != phone_event_channel)
-        return present;
     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
+    if (present && event && channel != phone_event_channel && runtime &&
+        runtime->phone_select_watch_count.load(std::memory_order_acquire) != 0u)
+        phone_select_name(*runtime, channel, event);
+    if (!present || !event || channel != phone_event_channel) {
+        if (runtime && channel == phone_event_channel && present == 0u) {
+            phone_pager_gesture_close(*runtime);
+            phone_select_taken_reset(*runtime);
+        }
+        return present;
+    }
+    if (runtime && runtime->phone_events_ready.load(std::memory_order_acquire) &&
+        !runtime->phone_disabled.load(std::memory_order_acquire) &&
+        runtime->phone_select_watch_count.load(std::memory_order_acquire) != 0u &&
+        phone_select_take(*runtime, event))
+        return present;
     if (runtime && runtime->phone_events_ready.load(std::memory_order_acquire) &&
         !runtime->phone_disabled.load(std::memory_order_acquire)) {
         PhoneEventCall call{*runtime, event, true};
@@ -15741,7 +16704,23 @@ extern "C" const void* VISE_CALL game_ui_map_style_search(
                 return &call.found->record;
         }
     }
-    return title_style_search(static_cast<const uint8_t*>(table), count, key);
+    // This detour replaces the title search (no trampoline). A torn style table
+    // during an interior HUD rebuild must miss, not access-violate the caller.
+    struct StyleSearchCall {
+        const uint8_t* table = nullptr;
+        uint16_t count = 0u;
+        uint32_t key = 0u;
+        const uint8_t* found = nullptr;
+    } search{static_cast<const uint8_t*>(table), count, key, nullptr};
+    if (invoke_guarded(
+            [](void* user) {
+                auto& pending = *static_cast<StyleSearchCall*>(user);
+                pending.found = title_style_search(pending.table, pending.count, pending.key);
+            },
+            &search)
+            .faulted)
+        return nullptr;
+    return search.found;
 }
 
 extern "C" uint8_t VISE_CALL game_ui_map_style_shown(const void* set, uint32_t key) noexcept
@@ -16746,6 +17725,11 @@ void game_ui_text_reset() noexcept
     TextHook::instance().reset();
 }
 
+std::atomic<void*>& game_ui_text_original() noexcept
+{
+    return g_text_original;
+}
+
 void game_ui_text_hook_install(void* original) noexcept
 {
     g_text_original.store(original, std::memory_order_release);
@@ -16772,6 +17756,10 @@ void game_ui_set_pages_ready(GameUiRuntime& runtime, bool text_hook_active) noex
 void game_ui_set_pause_ready(GameUiRuntime& runtime, bool ready) noexcept
 {
     runtime.pause_ready.store(ready && runtime.pause_symbols_ok, std::memory_order_release);
+    if (!runtime.pause_ready.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> guard(runtime.pause_mutex);
+        pause_clear_focus(runtime, true);
+    }
     refresh_game_ui_status(runtime);
 }
 
@@ -16797,6 +17785,16 @@ std::atomic<void*> g_settings_change_original{nullptr};
 GameUiPauseTrampolines& game_ui_pause_trampolines() noexcept
 {
     return g_pause_trampolines;
+}
+
+std::atomic<void*>& game_ui_settings_count_original() noexcept
+{
+    return g_settings_count_original;
+}
+
+std::atomic<void*>& game_ui_settings_change_original() noexcept
+{
+    return g_settings_change_original;
 }
 
 void game_ui_settings_hook_install(void* count_original, void* change_original) noexcept
@@ -16850,13 +17848,33 @@ struct PauseCallbackInflightGuard {
 } // namespace
 
 vise_status_t game_ui_pause_plugin_row_add(
-    GameUiRuntime& runtime, std::string_view label, int32_t order, uint32_t* out_id,
-    uint32_t icon) noexcept
+    GameUiRuntime& runtime, std::string_view label, uint32_t* out_id) noexcept
+{
+    return game_ui_pause_plugin_row_add_ex(
+        runtime, label, VISE_PAUSE_ICON_DEFAULT, 5u, 0u, out_id);
+}
+
+vise_status_t game_ui_pause_plugin_row_add_ex(
+    GameUiRuntime& runtime, std::string_view label, uint32_t icon_kind,
+    uint32_t icon_index, uint64_t icon_key, uint32_t* out_id) noexcept
+{
+    return game_ui_pause_plugin_row_add_ordered(runtime, label, 0, icon_kind, icon_index, icon_key, out_id);
+}
+
+vise_status_t game_ui_pause_plugin_row_add_ordered(
+    GameUiRuntime& runtime, std::string_view label, int32_t order, uint32_t icon_kind,
+    uint32_t icon_index, uint64_t icon_key, uint32_t* out_id) noexcept
 {
     if (!out_id)
         return VISE_ERR_INVALID_ARG;
     *out_id = 0u;
-    if (label.empty() || label.size() > pause_body_max || icon > VISE_PAUSE_ICON_QUIT)
+    if ((icon_kind > VISE_PAUSE_ICON_KEY && icon_kind != VISE_PAUSE_ICON_QUIT_TEXTURE) ||
+        (icon_kind == VISE_PAUSE_ICON_STOCK && icon_index > 5u) ||
+        (icon_kind == VISE_PAUSE_ICON_QUIT_TEXTURE && icon_key != 0u))
+        return VISE_ERR_INVALID_ARG;
+    if (icon_kind == VISE_PAUSE_ICON_NONE || icon_kind == VISE_PAUSE_ICON_KEY)
+        return VISE_ERR_NOT_SUPPORTED;
+    if (label.empty() || label.size() > pause_body_max)
         return VISE_ERR_INVALID_ARG;
     if (!runtime.pause_ready.load(std::memory_order_acquire))
         return runtime.pause_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
@@ -16895,8 +17913,9 @@ vise_status_t game_ui_pause_plugin_row_add(
     free_slot->id = id;
     free_slot->label = label_hash;
     free_slot->order = order;
-    free_slot->icon = icon;
     free_slot->button = 0u;
+    free_slot->icon_index = icon_kind == VISE_PAUSE_ICON_STOCK ? icon_index : 5u;
+    free_slot->quit_icon = icon_kind == VISE_PAUSE_ICON_QUIT_TEXTURE;
     free_slot->body = text;
     free_slot->widget = nullptr;
     free_slot->page = 0u;
@@ -16914,19 +17933,23 @@ vise_status_t game_ui_pause_plugin_row_remove(
     for (std::size_t i = 0; i < runtime.pause_rows.size(); ++i) {
         auto& row = runtime.pause_rows[i];
         if (row.active && row.plugin_owned && row.id == id) {
+            pause_clear_highlight(runtime, row.widget);
             row.active = false;
             runtime.pause_active_rows.fetch_sub(1u, std::memory_order_release);
             row.plugin_owned = false;
             row.custom_page_active = false;
             row.id = 0u;
             row.label = 0u;
-            row.icon = VISE_PAUSE_ICON_DEFAULT;
+            row.order = 0;
+            row.quit_icon = false;
             row.button = 0u;
             row.body.clear();
             row.widget = nullptr;
             row.page = 0u;
-            if (runtime.pause_focused == static_cast<int32_t>(i))
+            if (runtime.pause_focused == static_cast<int32_t>(i)) {
                 runtime.pause_focused = -1;
+                runtime.pause_focus_live = false;
+            }
             return VISE_OK;
         }
     }
@@ -16960,8 +17983,10 @@ vise_status_t game_ui_pause_plugin_set_page_active(
     }
     auto& row = runtime.pause_rows[static_cast<std::size_t>(target)];
     row.custom_page_active = active;
-    if (!active && restore_focus)
+    if (!active && restore_focus && runtime.pause_open && runtime.pause_router) {
+        pause_clear_focus(runtime, false, row.widget);
         runtime.pause_focused = target;
+    }
     return VISE_OK;
 }
 
@@ -17033,14 +18058,20 @@ extern "C" void VISE_CALL game_ui_pause_parse_array(
     }
     PauseInsertCall insert{};
     insert.runtime = runtime;
-    insert.source = element;
     insert.settings = probe.settings;
-    insert.ids = ids;
     insert.wanted = wanted;
+    insert.element = element;
+    insert.ids = ids;
+    {
+        std::lock_guard<std::mutex> guard(runtime->pause_mutex);
+        const auto ordered = ordered_pause_rows(*runtime);
+        for (std::size_t i = 0; i < ordered.count; ++i)
+            insert.icon_indexes[i] = runtime->pause_rows[ordered.indices[i]].icon_index;
+    }
     const auto insert_report = invoke_guarded(pause_insert_thunk, &insert);
-    if (insert_report.faulted || insert.failed) {
+    if (insert_report.faulted) {
         runtime->pause_ready.store(false, std::memory_order_release);
-        report(*runtime, "game ui pause rows: parser insertion or identity validation failed; pause rows are off "
+        report(*runtime, "game ui pause rows: parser insertion faulted; pause rows are off "
                          "until the game restarts");
         original(parser, element, destination);
         return;
@@ -17071,8 +18102,12 @@ extern "C" void VISE_CALL game_ui_pause_attach(
         runtime->pause_sources.fill(nullptr);
         runtime->pause_source_next.store(0u, std::memory_order_release);
         const auto ordered = ordered_pause_rows(*runtime);
-        for (std::size_t i = 0; i < ordered.count; ++i)
-            walk.labels[walk.label_count++] = runtime->pause_rows[ordered.indices[i]].label;
+        for (std::size_t i = 0; i < ordered.count; ++i) {
+            const auto& row = runtime->pause_rows[ordered.indices[i]];
+            walk.icon_indexes[walk.label_count] = row.icon_index;
+            walk.quit_icons[walk.label_count] = row.quit_icon;
+            walk.labels[walk.label_count++] = row.label;
+        }
     }
     if (walk.label_count == 0u) {
         original(node, root, first);
@@ -17110,71 +18145,70 @@ extern "C" void VISE_CALL game_ui_pause_attach(
     original(node, root, first);
 }
 
-struct PauseLoseFocusCall {
-    void (*function)(void*, uint8_t);
-    void* widget;
-};
-
-void pause_lose_focus_thunk(void* user) noexcept
-{
-    const auto& call = *static_cast<PauseLoseFocusCall*>(user);
-    call.function(call.widget, 0u);
-}
-
 extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexcept
 {
     const auto original = reinterpret_cast<void (*)(void*, void*)>(
         g_pause_trampolines.send.load(std::memory_order_acquire));
-    if (!original) {
+    if (!original)
+        return;
+    GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+    if (!runtime || !widget || !message ||
+        !runtime->pause_ready.load(std::memory_order_acquire) ||
+        runtime->pause_active_rows.load(std::memory_order_acquire) == 0u) {
+        original(widget, message);
         return;
     }
-    GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
-    if (runtime && widget && message && runtime->pause_ready.load(std::memory_order_acquire) &&
-        runtime->pause_active_rows.load(std::memory_order_acquire) != 0u) {
-        void* const vtable = read_pointer(message, 0u);
-        const auto vtable_addr = reinterpret_cast<uintptr_t>(vtable);
-        const auto base_addr = static_cast<uintptr_t>(runtime->image_base);
-        const auto offset = (vtable_addr >= base_addr) ? (vtable_addr - base_addr) : ~uintptr_t{0};
-        if (offset == pause_focus_gained_rva || offset == pause_focus_lost_rva) {
-            void* stale_widget = nullptr;
-            {
-                std::lock_guard<std::mutex> guard(runtime->pause_mutex);
-                const bool known = std::find(runtime->pause_widgets.begin(),
-                                             runtime->pause_widgets.end(), widget) !=
-                                   runtime->pause_widgets.end();
-                int32_t target = -1;
-                for (std::size_t i = 0; i < runtime->pause_rows.size(); ++i) {
-                    if (!runtime->pause_rows[i].active ||
-                        runtime->pause_rows[i].widget != widget)
-                        continue;
-                    target = static_cast<int32_t>(i);
+    const uintptr_t offset = pause_event_offset(*runtime, message);
+    const bool focus_message = offset == pause_focus_gained_rva || offset == pause_focus_lost_rva;
+    const bool open = pause_is_open(*runtime);
+    {
+        std::lock_guard<std::mutex> guard(runtime->pause_mutex);
+        if (!open) {
+            pause_clear_focus(*runtime, true);
+        } else if (focus_message) {
+            runtime->pause_open = true;
+            int32_t focused = -1;
+            for (std::size_t i = 0u; i < runtime->pause_rows.size(); ++i) {
+                const auto& row = runtime->pause_rows[i];
+                if (row.active && row.widget == widget) {
+                    focused = static_cast<int32_t>(i);
                     break;
                 }
-                if (offset == pause_focus_gained_rva && (known || target >= 0)) {
-                    const int32_t old = runtime->pause_focused;
-                    if (old >= 0 && static_cast<std::size_t>(old) < runtime->pause_rows.size() &&
-                        old != target) {
-                        const auto& previous = runtime->pause_rows[static_cast<std::size_t>(old)];
-                        if (previous.active && !previous.custom_page_active &&
-                            previous.widget &&
-                            std::find(runtime->pause_widgets.begin(), runtime->pause_widgets.end(),
-                                      previous.widget) != runtime->pause_widgets.end())
-                            stale_widget = previous.widget;
-                    }
-                    runtime->pause_focused = target;
-                } else if (offset == pause_focus_lost_rva && target >= 0 &&
-                           runtime->pause_focused == target) {
-                    runtime->pause_focused = -1;
-                }
             }
-            if (stale_widget && runtime->game.pause_lose_focus) {
-                PauseLoseFocusCall call{runtime->game.pause_lose_focus, stale_widget};
-                if (invoke_guarded(pause_lose_focus_thunk, &call).faulted)
-                    report(*runtime, "pause focus repair faulted; stale highlight may remain");
+            if (offset == pause_focus_gained_rva) {
+                pause_clear_focus(*runtime, false, focused >= 0 ? widget : nullptr);
+                runtime->pause_focused = focused; // Includes stock / foreign focus.
+                if (focused >= 0) {
+                    std::array<uint32_t, 3> counts{};
+                    if (pause_router_counts(PauseRouteScope::current, counts)) {
+                        runtime->pause_router = PauseRouteScope::current;
+                        runtime->pause_router_counts = counts;
+                        runtime->pause_focus_live = true;
+                    } else if (runtime->pause_router &&
+                               pause_router_counts(runtime->pause_router, counts) &&
+                               counts == runtime->pause_router_counts) {
+                        runtime->pause_focus_live = true;
+                    }
+                }
+            } else if (focused >= 0 && runtime->pause_focused == focused) {
+                runtime->pause_focused = -1;
+                runtime->pause_focus_live = false;
             }
         }
     }
+    // Record state before forwarding: a nested focus delivery must win. Clear
+    // visuals afterwards, since the original may paint an unfocused clone.
     original(widget, message);
+    const bool still_open = pause_is_open(*runtime);
+    std::lock_guard<std::mutex> guard(runtime->pause_mutex);
+    if (!still_open) {
+        pause_clear_focus(*runtime, true);
+    } else if (focus_message) {
+        for (std::size_t i = 0u; i < runtime->pause_rows.size(); ++i) {
+            if (runtime->pause_focused != static_cast<int32_t>(i))
+                pause_clear_highlight(*runtime, runtime->pause_rows[i].widget);
+        }
+    }
 }
 
 extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
@@ -17184,12 +18218,27 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
     if (!original)
         return 0;
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
-    if (runtime && event && runtime->pause_ready.load(std::memory_order_acquire) &&
-        runtime->pause_active_rows.load(std::memory_order_acquire) != 0u) {
-        void* const vtable = read_pointer(event, 0u);
-        const auto vtable_addr = reinterpret_cast<uintptr_t>(vtable);
-        const auto base_addr = static_cast<uintptr_t>(runtime->image_base);
-        const auto offset = (vtable_addr >= base_addr) ? (vtable_addr - base_addr) : ~uintptr_t{0};
+    const bool open = runtime && pause_is_open(*runtime);
+    bool owns_router = false;
+    if (runtime) {
+        std::lock_guard<std::mutex> guard(runtime->pause_mutex);
+        if (!open) {
+            pause_clear_focus(*runtime, true);
+        } else {
+            runtime->pause_open = true;
+            std::array<uint32_t, 3> counts{};
+            owns_router = router && router == runtime->pause_router &&
+                          pause_router_counts(router, counts) &&
+                          counts == runtime->pause_router_counts;
+            if (!owns_router)
+                pause_clear_focus(*runtime, false);
+        }
+    }
+    const bool ready = runtime && runtime->pause_ready.load(std::memory_order_acquire) &&
+                       runtime->pause_active_rows.load(std::memory_order_acquire) != 0u;
+    const uintptr_t offset = ready && owns_router && event
+        ? pause_event_offset(*runtime, event) : ~uintptr_t{0};
+    if (offset != ~uintptr_t{0}) {
 
         // 1. While a native ASI plugin's pause settings page is active, route
         //    commands to it first. Non-zero consumes the command; 0 passes
@@ -17233,7 +18282,7 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
             {
                 std::lock_guard<std::mutex> guard(runtime->pause_mutex);
                 focused = runtime->pause_focused;
-                if (focused >= 0 &&
+                if (runtime->pause_focus_live && focused >= 0 &&
                     static_cast<std::size_t>(focused) < runtime->pause_rows.size()) {
                     const auto& row = runtime->pause_rows[static_cast<std::size_t>(focused)];
                     active = row.active;
@@ -17266,7 +18315,16 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
             }
         }
     }
-    return original(router, event);
+    int result = 0;
+    {
+        const PauseRouteScope scope(router);
+        result = original(router, event);
+    }
+    if (runtime && !pause_is_open(*runtime)) {
+        std::lock_guard<std::mutex> guard(runtime->pause_mutex);
+        pause_clear_focus(*runtime, true);
+    }
+    return result;
 }
 
 extern "C" int VISE_CALL game_ui_settings_section_count(
@@ -17366,11 +18424,22 @@ extern "C" void* VISE_CALL game_ui_text_lookup(
     void* table_found) noexcept
 {
     if (void* const entry = TextHook::instance().lookup(hash)) {
-        if (table)
-            *static_cast<uint64_t*>(table) = text_any_table;
-        if (table_found)
-            *static_cast<uint64_t*>(table_found) = text_any_table;
-        return entry;
+        struct TextTableWrite {
+            void* table = nullptr;
+            void* table_found = nullptr;
+        } write{table, table_found};
+        const bool faulted = invoke_guarded(
+                                 [](void* user) {
+                                     auto& pending = *static_cast<TextTableWrite*>(user);
+                                     if (pending.table)
+                                         *static_cast<uint64_t*>(pending.table) = text_any_table;
+                                     if (pending.table_found)
+                                         *static_cast<uint64_t*>(pending.table_found) = text_any_table;
+                                 },
+                                 &write)
+                                 .faulted;
+        if (!faulted)
+            return entry;
     }
     const auto original = reinterpret_cast<TextLookupFn>(
         g_text_original.load(std::memory_order_acquire));
@@ -17382,10 +18451,27 @@ extern "C" void VISE_CALL game_ui_button_event(void* manager, void* payload) noe
     uint64_t handle = 0u;
     uint32_t action = 0u;
     if (payload) {
-        std::memcpy(&handle, static_cast<const uint8_t*>(payload) + 8u, sizeof(handle));
-        std::memcpy(&action, static_cast<const uint8_t*>(payload) + 0x10u, sizeof(action));
-        if (handle != 0u)
-            PageEvents::instance().record(handle, action);
+        struct ButtonPayloadRead {
+            const void* payload = nullptr;
+            uint64_t handle = 0u;
+            uint32_t action = 0u;
+        } read{payload, 0u, 0u};
+        // Interaction prompts near a door pass this on every press. A short or
+        // unmapped payload must not take down the UI thread before the title runs.
+        if (!invoke_guarded(
+                 [](void* user) {
+                     auto& pending = *static_cast<ButtonPayloadRead*>(user);
+                     const auto* bytes = static_cast<const uint8_t*>(pending.payload);
+                     std::memcpy(&pending.handle, bytes + 8u, sizeof(pending.handle));
+                     std::memcpy(&pending.action, bytes + 0x10u, sizeof(pending.action));
+                 },
+                 &read)
+                 .faulted) {
+            handle = read.handle;
+            action = read.action;
+            if (handle != 0u)
+                PageEvents::instance().record(handle, action);
+        }
     }
     const auto original = reinterpret_cast<ButtonEventFn>(
         g_button_original.load(std::memory_order_acquire));
@@ -17424,6 +18510,10 @@ GameUiRuntime::~GameUiRuntime() noexcept
 
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
 {
+    if (!pause_is_open(runtime)) {
+        std::lock_guard<std::mutex> guard(runtime.pause_mutex);
+        pause_clear_focus(runtime, true);
+    }
     drain_one_pending_map_sprite_release(runtime);
     const uint32_t asked = runtime.texture_set_release_asked.load(std::memory_order_acquire);
     if (asked == runtime.texture_set_release_done.load(std::memory_order_acquire)) {
@@ -17574,6 +18664,11 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_contact_add = &api_phone_contact_add;
     api.phone_contact_remove = &api_phone_contact_remove;
     api.phone_contact_poll = &api_phone_contact_poll;
+    api.phone_contact_callable_add = &api_phone_contact_callable_add;
+    api.phone_contact_callable_remove = &api_phone_contact_callable_remove;
+    api.phone_contact_callable_clear = &api_phone_contact_callable_clear;
+    api.phone_contact_callable_poll = &api_phone_contact_callable_poll;
+    api.phone_contact_callable_choose = &api_phone_contact_callable_choose;
     api.phone_app_poll = &api_phone_app_poll;
     api.mission_flag_get = &api_mission_flag_get;
     api.phone_app_add_clone = &api_phone_app_add_clone;
@@ -17597,11 +18692,18 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_selected_app = &api_phone_selected_app;
     api.phone_open_app = &api_phone_open_app;
     api.picture_rgba = &api_picture_rgba;
+    api.picture_key = &api_picture_key;
+    api.picture_source = &api_picture_source;
+    api.prompt_show_for = &api_prompt_show_for;
+    api.prompt_shown = &api_prompt_shown;
     api.phone_messages = &api_phone_messages;
     api.phone_grid_snapshot = &api_phone_grid_snapshot;
     api.map_sprite_swap = &api_map_sprite_swap;
     api.text_set = &api_text_set;
     api.text_clear = &api_text_clear;
+    api.text_override = &api_text_override;
+    api.phone_select_watch = &api_phone_select_watch;
+    api.phone_select_poll = &api_phone_select_poll;
     api.phone_screen_state = &api_phone_screen_state;
     api.phone_overlay_set = &api_phone_overlay_set;
     return &api;
@@ -17773,10 +18875,12 @@ bool init_game_ui(
         runtime.phone_apps.fill({});
         runtime.phone_pages = {};
         runtime.phone_focus = {};
+        phone_pager_gesture_close_locked(runtime);
         runtime.phone_call = {};
         runtime.next_phone_call_id = GameUiRuntime::first_phone_call_id;
         runtime.next_phone_app_id = phone_first_app_id;
         runtime.next_phone_app_order = 1u;
+        runtime.phone_callable_selected = 0u;
     }
     phone_lifecycle_reset(runtime);
     runtime.map_symbols_ok = false;
@@ -17861,6 +18965,10 @@ bool init_game_ui(
         runtime.pause_sources.fill(nullptr);
         runtime.pause_source_next.store(0u, std::memory_order_release);
         runtime.pause_focused = -1;
+        runtime.pause_open = false;
+        runtime.pause_focus_live = false;
+        runtime.pause_router = nullptr;
+        runtime.pause_router_counts.fill(0u);
         runtime.next_pause_id = 0x4C415200u;
     }
     {
@@ -18015,13 +19123,6 @@ bool init_game_ui(
         fill_pause_symbols(image_base, runtime.game);
         if (!is_panel_ok)
             runtime.game.pause_is_panel = nullptr;
-        uint32_t focus_verified = 0u, focus_missing = 0u;
-        if (verify_symbols(pause_lose_focus_symbol, 1u, image_base, image_size,
-                           focus_verified, focus_missing))
-            runtime.game.pause_lose_focus = reinterpret_cast<void (*)(void*, uint8_t)>(
-                static_cast<uintptr_t>(image_base + 0x230B540u));
-        else
-            report(runtime, "pause focus repair unavailable: game function did not match");
         runtime.pause_symbols_ok = true;
     }
 

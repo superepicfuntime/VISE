@@ -3,6 +3,7 @@
 #include "first_person_controller.hpp"
 #include "ped_catalog_data.hpp"
 #include "relationship_logic.hpp"
+#include "title_tls_decode.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
 
@@ -1050,7 +1051,58 @@ uintptr_t read_tls_block(int32_t slot) noexcept {
 #endif
 }
 
+// Slot named by a host rewrite of pin_task+0xDC, keyed by image base.
+// -1 means this base was probed and the load is not a redirect thunk.
+std::atomic<int32_t> g_redirected_tls_slot{-1};
+std::atomic<uintptr_t> g_redirected_tls_base{0};
+
+// Hosts that map the title as a library rewrite `mov rax, gs:[0x58]` at
+// pin_task+0xDC into `call thunk; nop4` and zero the PE `_tls_index`. The thunk
+// (`mov rax, gs:[0x58]; lea rax, [rax + slot*8]; ret`) is the only place the
+// real slot is still written. Cached per base; a different base drops the cache
+// and probes again. A failed read is not cached, so a base that is not mapped
+// yet is tried again on the next call.
+int32_t probe_redirected_tls_slot(uintptr_t base) noexcept {
+    if (base == 0u) {
+        return -1;
+    }
+    const uintptr_t cached_base = g_redirected_tls_base.load(std::memory_order_acquire);
+    if (cached_base == base) {
+        return g_redirected_tls_slot.load(std::memory_order_acquire);
+    }
+    if (cached_base != 0u) {
+        g_redirected_tls_slot.store(-1, std::memory_order_relaxed);
+        g_redirected_tls_base.store(0u, std::memory_order_release);
+    }
+
+    std::array<uint8_t, tls_decode::kTitleTlsLoadSize> load{};
+    const uintptr_t at = base + kRvaTaskPin +
+                         static_cast<uintptr_t>(tls_decode::kPinTaskOwnerTlsLoadOffset);
+    if (!safe_read_bytes(at, load.data(), load.size())) {
+        return -1;
+    }
+
+    uintptr_t thunk = 0u;
+    int32_t slot = -1;
+    if (tls_decode::decode_title_tls_load(load.data(), at, thunk) == 1) {
+        std::array<uint8_t, tls_decode::kTitleTlsThunkSize> code{};
+        if (!safe_read_bytes(thunk, code.data(), code.size())) {
+            return -1;
+        }
+        slot = tls_decode::decode_title_tls_thunk(code.data());
+    }
+
+    // Slot is published before the base, so a reader that observes this base
+    // also observes the slot that belongs to it.
+    g_redirected_tls_slot.store(slot, std::memory_order_relaxed);
+    g_redirected_tls_base.store(base, std::memory_order_release);
+    return slot;
+}
+
 int32_t title_tls_slot(uintptr_t base) noexcept {
+    if (const int32_t redirected = probe_redirected_tls_slot(base); redirected >= 0) {
+        return redirected;
+    }
     constexpr uintptr_t index_rva = 0x06E08B2Cu; // Scarlett 1.0.2.1 PE _tls_index
     uint32_t slot = 0u;
     if (base == 0u || !safe_read(base + index_rva, slot) || slot >= 128u) {
@@ -1746,6 +1798,7 @@ bool vehicle_spawner_ready() noexcept {
 }
 
 bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept {
+    note_vehicle_pool_scan();
     out = {};
     const uintptr_t base = game_image_base();
     RawVehiclePool raw{};
@@ -1795,6 +1848,7 @@ int find_spawned_vehicle(const natives::Invoker& inv,
                          uint64_t model_hash,
                          vise::Vec3 target_pos,
                          vise::NativeHandle& out_vehicle) noexcept {
+    note_vehicle_pool_scan();
     out_vehicle = {};
     const uintptr_t base = game_image_base();
     RawVehiclePool raw{};
@@ -1877,21 +1931,54 @@ int find_spawned_vehicle(const natives::Invoker& inv,
 bool find_nearest_empty_vehicle(const natives::Invoker& inv,
                                 vise::Vec3 player_pos,
                                 float max_distance,
-                                vise::NativeHandle& out_vehicle) noexcept {
+                                vise::NativeHandle& out_vehicle,
+                                vise::NativeHandle tracked,
+                                uint64_t tracked_model) noexcept {
     out_vehicle = {};
-    const uintptr_t base = game_image_base();
-    RawVehiclePool raw{};
-    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !read_raw_vehicle_pool(base, raw)) {
-        return false;
-    }
-
-    std::vector<uint32_t> states(raw.capacity);
-    if (!safe_read_bytes(raw.slots, states.data(), states.size() * sizeof(uint32_t))) {
+    if (!inv.ready() || !finite_vec3(player_pos) || !std::isfinite(max_distance) || max_distance <= 0.0f) {
         return false;
     }
 
     float best_dist = max_distance;
     bool found = false;
+    // The pool can omit add-ons. Revalidate the handle returned by our
+    // successful spawn before considering it alongside native search results.
+    if (tracked_model != 0u && tracked.valid() &&
+        inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, tracked) &&
+        inv.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, tracked) == tracked_model) {
+        const auto pos = inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, tracked, true);
+        if (finite_vec3(pos)) {
+            const float dist = std::hypot(pos.x - player_pos.x,
+                                          pos.y - player_pos.y,
+                                          pos.z - player_pos.z);
+            if (std::isfinite(dist) && dist <= best_dist) {
+                bool occupied = false;
+                for (int32_t seat = -1; seat <= 14; ++seat) {
+                    if (inv.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT, tracked, seat).valid()) {
+                        occupied = true;
+                        break;
+                    }
+                }
+                if (!occupied) {
+                    best_dist = dist;
+                    out_vehicle = tracked;
+                    found = true;
+                }
+            }
+        }
+    }
+
+    const uintptr_t base = game_image_base();
+    RawVehiclePool raw{};
+    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !read_raw_vehicle_pool(base, raw)) {
+        return found;
+    }
+
+    std::vector<uint32_t> states(raw.capacity);
+    if (!safe_read_bytes(raw.slots, states.data(), states.size() * sizeof(uint32_t))) {
+        return found;
+    }
+
     for (size_t i = 0; i < states.size(); ++i) {
         if ((states[i] & raw.mask) == raw.mask) {
             continue;
@@ -1953,6 +2040,7 @@ std::vector<vise::NativeHandle> find_nearby_vehicles(const natives::Invoker& inv
                                                      float max_distance,
                                                      vise::NativeHandle exclude_vehicle,
                                                      size_t max_results) noexcept {
+    note_vehicle_pool_scan();
     std::vector<vise::NativeHandle> out;
     if (!inv.ready() || max_results == 0u || !finite_vec3(center)) {
         return out;

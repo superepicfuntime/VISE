@@ -44,13 +44,17 @@ public:
 
     struct PauseMenuBackend {
         void* user = nullptr;
-        vise_status_t (*add_row)(void* user, std::string_view label, int32_t order,
+        vise_status_t (*add_row)(void* user, std::string_view label,
                                  uint32_t* out_row_id) noexcept = nullptr;
         vise_status_t (*remove_row)(void* user, uint32_t row_id) noexcept = nullptr;
         vise_status_t (*set_page_active)(void* user, uint32_t row_id, bool active,
                                          bool restore_focus) noexcept = nullptr;
-        vise_status_t (*add_row_with_icon)(void* user, std::string_view label, int32_t order,
-                                           uint32_t icon, uint32_t* out_row_id) noexcept = nullptr;
+        vise_status_t (*add_row_ex)(void* user, std::string_view label,
+                                    uint32_t icon_kind, uint32_t icon_index,
+                                    uint64_t icon_key, uint32_t* out_row_id) noexcept = nullptr;
+        vise_status_t (*add_row_ordered)(void* user, std::string_view label, int32_t order,
+                                         uint32_t icon_kind, uint32_t icon_index,
+                                         uint64_t icon_key, uint32_t* out_row_id) noexcept = nullptr;
     };
 
     enum class StartFailure {
@@ -331,6 +335,8 @@ private:
         void* user = nullptr;
         uint32_t generation = 0;
         uint32_t backend_row_id = 0;
+        uint32_t icon_kind = VISE_PAUSE_ICON_DEFAULT;
+        uint32_t icon_index = 5u;
         bool page_active = false;
         std::array<char, max_pause_label> label{};
         std::size_t label_len = 0;
@@ -395,7 +401,8 @@ private:
     vise_status_t add_key(Plugin& owner, vise_key_fn callback, void* user,
                           vise_handle_t& handle) noexcept;
     vise_status_t add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v1& desc, int32_t order,
-                                  uint32_t icon, vise_handle_t& handle) noexcept;
+                                  uint32_t icon_kind, uint32_t icon_index, uint64_t icon_key,
+                                  vise_handle_t& handle) noexcept;
     vise_status_t remove_pause_entry(Plugin& owner, vise_handle_t handle) noexcept;
     vise_status_t update_pause_page_state(Plugin& owner, vise_handle_t handle, bool active,
                                           bool restore_focus) noexcept;

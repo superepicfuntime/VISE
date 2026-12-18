@@ -137,6 +137,17 @@ struct VehiclePoolSnapshot {
     std::vector<uint32_t> states;
 };
 
+// Counts raw vehicle-pool walks (snapshot, spawned-vehicle diff, nearby scan).
+// Vehicle Cannon must not touch this. Tests reset it to catch a regression.
+[[nodiscard]] inline std::uint64_t& vehicle_pool_scan_count() noexcept {
+    static std::uint64_t count = 0u;
+    return count;
+}
+
+inline void note_vehicle_pool_scan() noexcept {
+    ++vehicle_pool_scan_count();
+}
+
 [[nodiscard]] bool vehicle_spawner_ready() noexcept;
 [[nodiscard]] bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept;
 
@@ -157,10 +168,15 @@ struct VehiclePoolSnapshot {
                                        vise::NativeHandle& out_vehicle) noexcept;
 
 // Finds the closest empty vehicle within max_distance meters of player_pos.
+// The raw pool can omit a Vehicle Forge add-on, so `tracked` (the last add-on
+// spawn, model `tracked_model`) is considered before the pool walk. Pass a
+// default handle and 0 to ignore it. The pool walk itself is unchanged.
 [[nodiscard]] bool find_nearest_empty_vehicle(const natives::Invoker& inv,
                                               vise::Vec3 player_pos,
                                               float max_distance,
-                                              vise::NativeHandle& out_vehicle) noexcept;
+                                              vise::NativeHandle& out_vehicle,
+                                              vise::NativeHandle tracked = {},
+                                              uint64_t tracked_model = 0u) noexcept;
 
 // SEH-guarded walk of g_RawVehiclePool (0x0ABBE8C8) returning vehicles within max_distance
 // meters of center (excluding exclude_vehicle). Offline-safe (returns empty when image not mapped).
