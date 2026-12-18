@@ -20,20 +20,20 @@ before the parser, and the attached widget tree is walked to map our copies.
   `game ui pause parser: element=... children=N [i class=... type=... n=...] stack=<0|1>`; a match logs
   `game ui pause parser: pause list matched ...`, and attach keeps logging
   `our rows went into <k> sources of the pause list since the last attach` (k should be 1).
-- **Row identities.** Each Settings clone receives a distinct top-level `Name` before parsing,
-  because the native focus manager uses case-sensitive widget names in its paths. VISE checks the
-  source name, copied buffer and name-hash collisions; if those checks fail, it disables pause rows
-  and logs the failure instead of inserting another row with the Settings identity.
-- **Mod-row order.** Native plugins may request a signed order through the ABI 1.9
+- **Row identities.** Each clone receives a distinct top-level `Name` before parsing when the
+  source exposes a valid name, because the native focus manager uses case-sensitive widget names
+  in its paths. The copied buffer is checked before mutation; unavailable names fall back to the
+  upstream cloning behavior.
+- **Mod-row order.** Native plugins may request a signed order through the fork's ABI 1.11
   `pause_menu_order` extension. Smaller values appear first after the stock rows; the default is
   zero, and equal values keep their existing slot order. Changes appear on the next menu build.
-- **Mod-row icons.** ABI 1.10's `pause_menu_icon` extension selects stock icon pairs:
-  Settings, Map, Game, Store, Help, Photo, or Quit. The row's image widgets use texture set
-  `0xF12C8D5E71C5119B`; their normal/focused texture hashes are stored at `+0x190` on the
-  `0x619DBA0` image widget. VISE changes only matching stock icon leaves, not other images in the row.
-  The default Quit and Game selections were confirmed in-game with ViseTweaks.
-- **Focus.** Moving to a stock row clears a previously focused mod row so it cannot remain
-  highlighted or consume Accept. The title's focus-loss function is byte-checked before use.
+- **Mod-row icons.** Upstream ABI 1.9 clones stock rows 0..5, preserving their native icons.
+  The fork additionally supports the stock Quit texture (not a stock row) via
+  `VISE_PAUSE_ICON_QUIT_TEXTURE`; it changes only the Settings icon leaves in a cloned row.
+  The texture set is `0xF12C8D5E71C5119B`; normal/focus hashes are at `+0x190` on the
+  `0x619DBA0` image widget. Quit and Game were confirmed in-game with ViseTweaks.
+- **Focus.** Upstream focus tracking clears cloned highlights on focus loss and close, and
+  gates Accept on visible pause state and the captured router.
 - **Attach walk.** Only a panel is allowed to expose children at `+0x16C`/`+0x170`; a text/leaf
   widget has arbitrary data there. The walk calls the title's own `pause.is_panel` (`0x593240`,
   entry bytes `56 57 48 83 EC 28 48 8D 7C 24 24 48 89 CE 48 89 F9`) and returns for every node it
@@ -57,8 +57,8 @@ Larger future descriptors are accepted. `flags` remains zero.
   icon has no verified operation yet.
 - `VISE_PAUSE_ICON_STOCK` (2) clones stock child `icon_index` (0..5), including
   its icon. The custom label replaces text hashes found on that template.
-- `VISE_PAUSE_ICON_KEY` (3) returns `VISE_ERR_NOT_SUPPORTED` for every key:
-  no pause texture field has been verified. Phone texture offsets do not apply.
+- `VISE_PAUSE_ICON_KEY` (3) returns `VISE_ERR_NOT_SUPPORTED` for every key.
+- Fork-only `VISE_PAUSE_ICON_QUIT_TEXTURE` (8) selects the verified stock Quit texture.
 
 Use a host with ABI minor 9 or later for icon selection. Older hosts accept
 the descriptor prefix and retain their default Settings icon. An older
