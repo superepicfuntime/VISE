@@ -27,6 +27,11 @@ before the parser, and the attached widget tree is walked to map our copies.
 - **Mod-row order.** Native plugins may request a signed order through the ABI 1.9
   `pause_menu_order` extension. Smaller values appear first after the stock rows; the default is
   zero, and equal values keep their existing slot order. Changes appear on the next menu build.
+- **Mod-row icons.** ABI 1.10's `pause_menu_icon` extension selects stock icon pairs:
+  Settings, Map, Game, Store, Help, Photo, or Quit. The row's image widgets use texture set
+  `0xF12C8D5E71C5119B`; their normal/focused texture hashes are stored at `+0x190` on the
+  `0x619DBA0` image widget. VISE changes only matching stock icon leaves, not other images in the row.
+  The default Quit and Game selections were confirmed in-game with ViseTweaks.
 - **Focus.** Moving to a stock row clears a previously focused mod row so it cannot remain
   highlighted or consume Accept. The title's focus-loss function is byte-checked before use.
 - **Attach walk.** Only a panel is allowed to expose children at `+0x16C`/`+0x170`; a text/leaf

@@ -453,6 +453,27 @@ public:
         return register_pause_entry(&desc, out_handle);
     }
 
+    vise_status_t register_pause_entry(std::string_view label,
+                                       vise_pause_select_fn on_select,
+                                       vise_pause_command_fn on_command,
+                                       void *user,
+                                       vise_handle_t *out_handle,
+                                       int32_t order,
+                                       uint32_t icon) const noexcept
+    {
+        vise_pause_entry_icon_desc_v1 desc{};
+        desc.ordered.entry.size = sizeof(desc);
+        desc.ordered.entry.flags = VISE_PAUSE_ENTRY_ICON |
+                                   (order ? VISE_PAUSE_ENTRY_ORDERED : 0u);
+        desc.ordered.entry.label = view(label);
+        desc.ordered.entry.on_select = on_select;
+        desc.ordered.entry.on_command = on_command;
+        desc.ordered.entry.user = user;
+        desc.ordered.order = order;
+        desc.icon = icon;
+        return register_pause_entry(&desc.ordered.entry, out_handle);
+    }
+
     vise_status_t unregister_pause_entry(vise_handle_t handle) const noexcept
     {
         if (!has_slot(offsetof(vise_host_api_v1, unregister_pause_entry),

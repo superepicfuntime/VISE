@@ -102,6 +102,15 @@ the extension use order zero; equal values retain the existing slot order. The o
 when the pause menu is next built. Older hosts do not understand this flag, so query the capability
 first and use the original descriptor when it is unavailable.
 
+ABI 1.10 adds the `"pause_menu_icon"` capability to `register_pause_entry`. Pass a
+`vise_pause_entry_icon_desc_v1` through `&desc.ordered.entry`, set `entry.size` to
+the extended descriptor size and `entry.flags` to `VISE_PAUSE_ENTRY_ICON`. Combine
+it with `VISE_PAUSE_ENTRY_ORDERED` to also use `ordered.order`. The `icon` field
+accepts `VISE_PAUSE_ICON_DEFAULT`, `SETTINGS`, `MAP`, `GAME`, `STORE`, `HELP`,
+`PHOTO`, or `QUIT`; default leaves the cloned Settings icon unchanged. Older hosts
+do not understand the icon flag, so query the capability and fall back to the
+ordering descriptor or original descriptor when unavailable.
+
 Arguments and return values cross `invoke_native` and `invoke_interface` through the fixed-capacity, allocation-free `vise_native_ctx_v1` struct (`size`, `arg_count` up to `VISE_NATIVE_MAX_ARGS = 16`, `return_count` up to `VISE_NATIVE_MAX_RETURNS = 4`, `flags = 0`, `args[16]`, `returns[4]`). Each 64-bit slot matches an 8-byte RAGE script stack cell (16-byte entity handles and 3D vectors span 2 consecutive slots). Plugins must check `query_capability("natives")` before calling native APIs and may call `invoke_native` / `invoke_interface` only on the active script thread (`VISE_ERR_UNAVAILABLE` during init, overlay UI dispatch, and shutdown). See [docs/natives-abi-1.1.md](natives-abi-1.1.md) for slot encoding rules and error codes.
 
 `ctx` is an opaque host pointer. Pass it back as the first argument of every function in the vtable. The C++ `vise::Host` wrapper (along with `vise::NativeCall`) does this for you. The host table and its context stay valid through plugin shutdown and until all registered callbacks have been cleared.

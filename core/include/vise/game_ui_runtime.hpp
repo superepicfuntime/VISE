@@ -355,6 +355,7 @@ struct GameUiRuntime {
         uint32_t id = 0u;
         uint32_t label = 0u;  // text-hook heading hash
         int32_t order = 0;    // native pause rows sort in ascending order
+        uint32_t icon = 0u;   // VISE_PAUSE_ICON_*
         uint32_t button = 0u; // text-hook button label hash
         std::string body;
         void* widget = nullptr; // the row widget found at attach
@@ -901,7 +902,8 @@ void game_ui_set_radio_ready(GameUiRuntime& runtime, bool hook_installed) noexce
 void game_ui_set_pause_ready(GameUiRuntime& runtime, bool ready) noexcept;
 void game_ui_set_settings_ready(GameUiRuntime& runtime, bool ready) noexcept;
 vise_status_t game_ui_pause_plugin_row_add(
-    GameUiRuntime& runtime, std::string_view label, int32_t order, uint32_t* out_id) noexcept;
+    GameUiRuntime& runtime, std::string_view label, int32_t order, uint32_t* out_id,
+    uint32_t icon = VISE_PAUSE_ICON_DEFAULT) noexcept;
 vise_status_t game_ui_pause_plugin_row_remove(
     GameUiRuntime& runtime, uint32_t id) noexcept;
 vise_status_t game_ui_pause_plugin_set_page_active(

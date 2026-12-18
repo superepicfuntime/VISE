@@ -2252,6 +2252,7 @@ struct MockPauseBackendState {
     uint32_t last_restored_row = 0u;
     uint32_t last_removed_row = 0u;
     int32_t last_order = 0;
+    uint32_t last_icon = 0u;
 };
 
 vise_status_t mock_pause_add(void* user, std::string_view, int32_t order, uint32_t* out_id) noexcept
@@ -2261,6 +2262,14 @@ vise_status_t mock_pause_add(void* user, std::string_view, int32_t order, uint32
     s.last_order = order;
     *out_id = s.next_id++;
     return VISE_OK;
+}
+
+vise_status_t mock_pause_add_icon(void* user, std::string_view label, int32_t order,
+                                  uint32_t icon, uint32_t* out_id) noexcept
+{
+    auto& state = *static_cast<MockPauseBackendState*>(user);
+    state.last_icon = icon;
+    return mock_pause_add(user, label, order, out_id);
 }
 
 vise_status_t mock_pause_remove(void* user, uint32_t row_id) noexcept
@@ -2498,13 +2507,14 @@ bool pause_order_registration()
 {
     MockPauseBackendState state{};
     const Core::PauseMenuBackend backend{&state, mock_pause_add, mock_pause_remove,
-                                         mock_pause_set_active};
+                                         mock_pause_set_active, mock_pause_add_icon};
     Core core;
     core.set_pause_menu_backend(&backend);
     Core::Plugin plugin(core);
     CHECK(plugin.start(init_first) == VISE_OK);
     const vise::Host api(first_api);
     CHECK(api.has_capability("pause_menu_order"));
+    CHECK(api.has_capability("pause_menu_icon"));
 
     vise_pause_entry_desc_v1 normal{};
     normal.size = sizeof(normal);
@@ -2515,7 +2525,7 @@ bool pause_order_registration()
     CHECK(state.last_order == 0);
 
     auto invalid = normal;
-    invalid.flags = 2u;
+    invalid.flags = 4u;
     vise_handle_t invalid_handle{};
     CHECK(api.register_pause_entry(&invalid, &invalid_handle) == VISE_ERR_INVALID_ARG);
     CHECK(invalid_handle.id == 0u);
@@ -2532,6 +2542,26 @@ bool pause_order_registration()
     CHECK(state.last_order == -42);
     CHECK(api.unregister_pause_entry(ordered_handle) == VISE_OK);
     CHECK(api.unregister_pause_entry(normal_handle) == VISE_OK);
+
+    vise_pause_entry_icon_desc_v1 icon{};
+    icon.ordered.entry = normal;
+    icon.ordered.entry.label = vise::view("Icon");
+    icon.ordered.entry.flags = VISE_PAUSE_ENTRY_ICON | VISE_PAUSE_ENTRY_ORDERED;
+    icon.ordered.order = 7;
+    icon.icon = VISE_PAUSE_ICON_QUIT;
+    vise_handle_t icon_handle{};
+    CHECK(api.register_pause_entry(&icon.ordered.entry, &icon_handle) == VISE_ERR_INVALID_ARG);
+    icon.ordered.entry.size = sizeof(icon);
+    CHECK(api.register_pause_entry(&icon.ordered.entry, &icon_handle) == VISE_OK);
+    CHECK(state.last_order == 7 && state.last_icon == VISE_PAUSE_ICON_QUIT);
+    CHECK(api.unregister_pause_entry(icon_handle) == VISE_OK);
+    icon.ordered.entry.flags = VISE_PAUSE_ENTRY_ICON;
+    icon.icon = VISE_PAUSE_ICON_GAME;
+    CHECK(api.register_pause_entry(&icon.ordered.entry, &icon_handle) == VISE_OK);
+    CHECK(state.last_order == 0 && state.last_icon == VISE_PAUSE_ICON_GAME);
+    CHECK(api.unregister_pause_entry(icon_handle) == VISE_OK);
+    icon.icon = VISE_PAUSE_ICON_QUIT + 1u;
+    CHECK(api.register_pause_entry(&icon.ordered.entry, &icon_handle) == VISE_ERR_INVALID_ARG);
     plugin.stop();
     return true;
 }

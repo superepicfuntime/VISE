@@ -7012,6 +7012,12 @@ private:
                                 *static_cast<vise::core::GameUiRuntime*>(user), row_id,
                                 page_active, restore_focus);
                         },
+                        [](void* user, std::string_view label, int32_t order, uint32_t icon,
+                           uint32_t* out_id) noexcept {
+                            return vise::core::game_ui_pause_plugin_row_add(
+                                *static_cast<vise::core::GameUiRuntime*>(user), label, order,
+                                out_id, icon);
+                        },
                     };
                     core_ref.set_pause_menu_backend(&backend);
                     vise::core::game_ui_set_pause_callbacks(

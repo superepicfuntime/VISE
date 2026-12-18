@@ -796,7 +796,7 @@ void Core::remove_backend_rows(const std::array<uint32_t, pause_capacity>& rows,
 }
 
 vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v1& desc, int32_t order,
-                                    vise_handle_t& handle) noexcept
+                                    uint32_t icon, vise_handle_t& handle) noexcept
 {
     const std::string_view label(desc.label.data, desc.label.len);
     std::scoped_lock lock(pause_mutex_);
@@ -816,8 +816,10 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
         return VISE_ERR_OUT_OF_MEMORY;
 
     uint32_t row_id = 0u;
-    if (pause_backend_.add_row) {
-        const vise_status_t status = pause_backend_.add_row(pause_backend_.user, label, order, &row_id);
+    if (pause_backend_.add_row_with_icon || pause_backend_.add_row) {
+        const vise_status_t status = pause_backend_.add_row_with_icon
+            ? pause_backend_.add_row_with_icon(pause_backend_.user, label, order, icon, &row_id)
+            : pause_backend_.add_row(pause_backend_.user, label, order, &row_id);
         if (status != VISE_OK)
             return status;
         if (row_id == 0u)
@@ -2155,6 +2157,7 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
                       (plugin.core_.has_target_image() && capability == "target_image") ||
                       (plugin.core_.pause_menu_enabled() && capability == "pause_menu") ||
                       (plugin.core_.pause_menu_enabled() && capability == "pause_menu_order") ||
+                      (plugin.core_.pause_menu_enabled() && capability == "pause_menu_icon") ||
                       (plugin.core_.hooks_enabled() && capability == "hooks") ||
                       (plugin.core_.log_history() != nullptr && capability == "log_read"));
     return VISE_OK;
@@ -2533,22 +2536,31 @@ vise_status_t VISE_CALL Core::Plugin::register_pause_entry(
     if (!ctx || !desc || !out)
         return VISE_ERR_INVALID_ARG;
     if (desc->size < sizeof(vise_pause_entry_desc_v1) ||
-        (desc->flags != 0u && desc->flags != VISE_PAUSE_ENTRY_ORDERED) ||
+        (desc->flags & ~(VISE_PAUSE_ENTRY_ORDERED | VISE_PAUSE_ENTRY_ICON)) != 0u ||
         !desc->on_select || !valid_pause_label(desc->label))
         return VISE_ERR_INVALID_ARG;
     int32_t order = 0;
-    if (desc->flags == VISE_PAUSE_ENTRY_ORDERED) {
+    if (desc->flags & VISE_PAUSE_ENTRY_ORDERED) {
         constexpr auto offset = offsetof(vise_pause_entry_ordered_desc_v1, order);
         if (desc->size < offset + sizeof(order))
             return VISE_ERR_INVALID_ARG;
         std::memcpy(&order, reinterpret_cast<const uint8_t*>(desc) + offset, sizeof(order));
+    }
+    uint32_t icon = VISE_PAUSE_ICON_DEFAULT;
+    if (desc->flags & VISE_PAUSE_ENTRY_ICON) {
+        constexpr auto offset = offsetof(vise_pause_entry_icon_desc_v1, icon);
+        if (desc->size < offset + sizeof(icon))
+            return VISE_ERR_INVALID_ARG;
+        std::memcpy(&icon, reinterpret_cast<const uint8_t*>(desc) + offset, sizeof(icon));
+        if (icon > VISE_PAUSE_ICON_QUIT)
+            return VISE_ERR_INVALID_ARG;
     }
 
     auto& plugin = *static_cast<Plugin*>(ctx);
     const auto st = plugin.state_.load(std::memory_order_acquire);
     if (st != State::starting && st != State::running)
         return VISE_ERR_UNAVAILABLE;
-    return plugin.core_.add_pause_entry(plugin, *desc, order, *out);
+    return plugin.core_.add_pause_entry(plugin, *desc, order, icon, *out);
 }
 
 vise_status_t VISE_CALL Core::Plugin::unregister_pause_entry(

@@ -3637,19 +3637,23 @@ bool test_pause_ordered_attach()
     (void)make_game_ui_api(runtime);
     set_fake_pause_trampolines(true);
     uint32_t exit_id = 0u, first_id = 0u, second_id = 0u;
-    CHECK(game_ui_pause_plugin_row_add(runtime, "Exit", 100, &exit_id) == VISE_OK);
-    CHECK(game_ui_pause_plugin_row_add(runtime, "First", 0, &first_id) == VISE_OK);
+    CHECK(game_ui_pause_plugin_row_add(runtime, "Exit", 100, &exit_id, VISE_PAUSE_ICON_QUIT) == VISE_OK);
+    CHECK(game_ui_pause_plugin_row_add(runtime, "First", 0, &first_id, VISE_PAUSE_ICON_GAME) == VISE_OK);
     CHECK(game_ui_pause_plugin_row_add(runtime, "Second", 0, &second_id) == VISE_OK);
 
     std::array<uint8_t, 0x200> root{};
     std::array<std::array<uint8_t, 0x200>, 9> rows{};
     std::array<std::array<uint8_t, 0x200>, 9> labels{};
+    std::array<std::array<std::array<uint8_t, 0x1a0>, 3>, 9> icons{};
     std::array<void*, 9> row_ptrs{};
-    std::array<std::array<void*, 1>, 9> label_ptrs{};
+    std::array<std::array<void*, 4>, 9> label_ptrs{};
     const auto putptr = [](void* base, std::size_t offset, const void* value) {
         std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
     };
     const auto put32 = [](void* base, std::size_t offset, uint32_t value) {
+        std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
+    };
+    const auto put64 = [](void* base, std::size_t offset, uint64_t value) {
         std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
     };
     putptr(root.data(), 0u, reinterpret_cast<void*>(runtime.image_base + 0x631AD00u));
@@ -3658,8 +3662,15 @@ bool test_pause_ordered_attach()
     for (std::size_t i = 0; i < rows.size(); ++i) {
         row_ptrs[i] = rows[i].data();
         label_ptrs[i][0] = labels[i].data();
+        for (std::size_t icon = 0; icon < 3; ++icon) {
+            label_ptrs[i][icon + 1u] = icons[i][icon].data();
+            putptr(icons[i][icon].data(), 0u, reinterpret_cast<void*>(runtime.image_base + 0x619DBA0u));
+            put64(icons[i][icon].data(), 0x188u, icon == 2u ? 0x75C5206AEF67001Bull : 0xF12C8D5E71C5119Bull);
+            put32(icons[i][icon].data(), 0x190u, icon == 0u ? 0xEEEF2841u :
+                                                 icon == 1u ? 0xB832F9A3u : 0x12345678u);
+        }
         putptr(rows[i].data(), 0u, reinterpret_cast<void*>(runtime.image_base + 0x6310470u));
-        put32(rows[i].data(), 0x16cu, 1u);
+        put32(rows[i].data(), 0x16cu, 4u);
         putptr(rows[i].data(), 0x170u, label_ptrs[i].data());
         putptr(labels[i].data(), 0u, reinterpret_cast<void*>(runtime.image_base + 0x61A2C90u));
         put32(labels[i].data(), 0x198u, 0x2226FB22u);
@@ -3672,6 +3683,13 @@ bool test_pause_ordered_attach()
     CHECK(read_u32_test(labels[6].data(), 0x198u) == runtime.pause_rows[1].label);
     CHECK(read_u32_test(labels[7].data(), 0x198u) == runtime.pause_rows[2].label);
     CHECK(read_u32_test(labels[8].data(), 0x198u) == runtime.pause_rows[0].label);
+    CHECK(read_u32_test(icons[5][0].data(), 0x190u) == 0xEEEF2841u);
+    CHECK(read_u32_test(icons[6][0].data(), 0x190u) == 0x49F450F8u);
+    CHECK(read_u32_test(icons[6][1].data(), 0x190u) == 0x93D02962u);
+    CHECK(read_u32_test(icons[7][0].data(), 0x190u) == 0xEEEF2841u);
+    CHECK(read_u32_test(icons[8][0].data(), 0x190u) == 0x0BC80642u);
+    CHECK(read_u32_test(icons[8][1].data(), 0x190u) == 0xBD1D2485u);
+    CHECK(read_u32_test(icons[8][2].data(), 0x190u) == 0x12345678u);
     set_fake_pause_trampolines(false);
     return true;
 }

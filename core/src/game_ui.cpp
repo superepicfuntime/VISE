@@ -464,6 +464,10 @@ constexpr uint32_t settings_text_vtable_rva = 0x61A2C90u;
 constexpr uint32_t settings_text_derived_vtable_rva = 0x61A38E0u;
 constexpr std::size_t pause_row_text_label_offset = 0x198u;
 constexpr std::size_t pause_row_text_resolved_offset = 0x190u;
+constexpr uint32_t pause_icon_vtable_rva = 0x619DBA0u;
+constexpr uint64_t pause_icon_texture_set = 0xF12C8D5E71C5119Bull;
+constexpr std::size_t pause_icon_texture_set_offset = 0x188u;
+constexpr std::size_t pause_icon_texture_hash_offset = 0x190u;
 constexpr std::size_t row_children_count_offset = 0x16Cu;
 constexpr std::size_t row_children_array_offset = 0x170u;
 constexpr std::size_t widget_vtable_offset = 0x0u;
@@ -4227,6 +4231,13 @@ uint32_t read_u32(const void* base, std::size_t offset) noexcept
     return value;
 }
 
+uint64_t read_u64(const void* base, std::size_t offset) noexcept
+{
+    uint64_t value = 0u;
+    std::memcpy(&value, static_cast<const uint8_t*>(base) + offset, sizeof(value));
+    return value;
+}
+
 uint8_t read_u8(const void* base, std::size_t offset) noexcept
 {
     return *(static_cast<const uint8_t*>(base) + offset);
@@ -4285,6 +4296,7 @@ vise_status_t pause_row_add_impl(
     free_slot->id = id;
     free_slot->label = label_hash;
     free_slot->order = 0;
+    free_slot->icon = VISE_PAUSE_ICON_DEFAULT;
     free_slot->button = button_hash;
     free_slot->body = text;
     free_slot->widget = nullptr;
@@ -4811,6 +4823,46 @@ void set_text_hashes(
         set_text_hashes(runtime, children[i], hash, depth + 1u);
 }
 
+struct PauseIconTextures { uint32_t normal, focused; };
+constexpr PauseIconTextures pause_icon_textures[] = {
+    {0u, 0u},
+    {0xEEEF2841u, 0xB832F9A3u}, // Settings
+    {0x54853F96u, 0xFB7201DBu}, // Map
+    {0x49F450F8u, 0x93D02962u}, // Game
+    {0xFC40FF6Eu, 0x803C5B31u}, // Store
+    {0xBC3F3895u, 0xC07F5D37u}, // Help
+    {0x22160851u, 0x4FAF39EFu}, // Photo Studio
+    {0x0BC80642u, 0xBD1D2485u}, // Quit
+};
+
+void set_pause_icon(GameUiRuntime& runtime, void* node, uint32_t icon, std::size_t depth) noexcept
+{
+    if (!node || !icon || icon > VISE_PAUSE_ICON_QUIT || depth > 8u)
+        return;
+    if (widget_class_is(runtime, node, pause_icon_vtable_rva)) {
+        if (read_u64(node, pause_icon_texture_set_offset) == pause_icon_texture_set) {
+            const auto hash = read_u32(node, pause_icon_texture_hash_offset);
+            for (const auto& textures : pause_icon_textures) {
+                if (hash == textures.normal && hash)
+                    write_u32(node, pause_icon_texture_hash_offset, pause_icon_textures[icon].normal);
+                else if (hash == textures.focused && hash)
+                    write_u32(node, pause_icon_texture_hash_offset, pause_icon_textures[icon].focused);
+                else continue;
+                return;
+            }
+        }
+        return;
+    }
+    if (!pause_node_can_hold_children(runtime, node))
+        return;
+    const auto count = read_u32(node, widget_child_count_offset);
+    auto* const children = static_cast<void* const*>(read_pointer(node, widget_child_array_offset));
+    if (!children || !count || count > widget_children_limit)
+        return;
+    for (uint32_t i = 0; i < count; ++i)
+        set_pause_icon(runtime, children[i], icon, depth + 1u);
+}
+
 struct OrderedPauseRows {
     std::array<std::size_t, pause_max_rows> indices{};
     std::size_t count = 0u;
@@ -4878,13 +4930,18 @@ void attach_walk(AttachWalk& walk, void* node, std::size_t depth) noexcept
                  i < capped_rows && assigned < walk.label_count; ++i, ++assigned) {
                 void* const row = rows[i];
                 set_text_hashes(*walk.runtime, row, walk.labels[assigned], 0u);
-                std::lock_guard<std::mutex> guard(walk.runtime->pause_mutex);
-                for (auto& entry : walk.runtime->pause_rows) {
-                    if (entry.active && entry.label == walk.labels[assigned]) {
-                        entry.widget = row;
-                        break;
+                uint32_t icon = VISE_PAUSE_ICON_DEFAULT;
+                {
+                    std::lock_guard<std::mutex> guard(walk.runtime->pause_mutex);
+                    for (auto& entry : walk.runtime->pause_rows) {
+                        if (entry.active && entry.label == walk.labels[assigned]) {
+                            entry.widget = row;
+                            icon = entry.icon;
+                            break;
+                        }
                     }
                 }
+                set_pause_icon(*walk.runtime, row, icon, 0u);
             }
             {
                 std::lock_guard<std::mutex> guard(walk.runtime->pause_mutex);
@@ -16793,12 +16850,13 @@ struct PauseCallbackInflightGuard {
 } // namespace
 
 vise_status_t game_ui_pause_plugin_row_add(
-    GameUiRuntime& runtime, std::string_view label, int32_t order, uint32_t* out_id) noexcept
+    GameUiRuntime& runtime, std::string_view label, int32_t order, uint32_t* out_id,
+    uint32_t icon) noexcept
 {
     if (!out_id)
         return VISE_ERR_INVALID_ARG;
     *out_id = 0u;
-    if (label.empty() || label.size() > pause_body_max)
+    if (label.empty() || label.size() > pause_body_max || icon > VISE_PAUSE_ICON_QUIT)
         return VISE_ERR_INVALID_ARG;
     if (!runtime.pause_ready.load(std::memory_order_acquire))
         return runtime.pause_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
@@ -16837,6 +16895,7 @@ vise_status_t game_ui_pause_plugin_row_add(
     free_slot->id = id;
     free_slot->label = label_hash;
     free_slot->order = order;
+    free_slot->icon = icon;
     free_slot->button = 0u;
     free_slot->body = text;
     free_slot->widget = nullptr;
@@ -16861,6 +16920,7 @@ vise_status_t game_ui_pause_plugin_row_remove(
             row.custom_page_active = false;
             row.id = 0u;
             row.label = 0u;
+            row.icon = VISE_PAUSE_ICON_DEFAULT;
             row.button = 0u;
             row.body.clear();
             row.widget = nullptr;
