@@ -2255,6 +2255,7 @@ struct MockPauseBackendState {
     uint32_t icon_index = 0u;
     uint64_t icon_key = 0u;
     int32_t last_order = 0;
+    uint32_t legacy_icon = 0u;
 };
 
 vise_status_t mock_pause_add(void* user, std::string_view, uint32_t* out_id) noexcept
@@ -2283,6 +2284,14 @@ vise_status_t mock_pause_add_ordered(void* user, std::string_view label, int32_t
     auto& state = *static_cast<MockPauseBackendState*>(user);
     state.last_order = order;
     return mock_pause_add_ex(user, label, kind, index, key, out_id);
+}
+vise_status_t mock_pause_add_legacy(void* user, std::string_view label, int32_t order,
+                                    uint32_t icon, uint32_t* out_id) noexcept
+{
+    auto& state = *static_cast<MockPauseBackendState*>(user);
+    state.last_order = order;
+    state.legacy_icon = icon;
+    return mock_pause_add(user, label, out_id);
 }
 
 vise_status_t mock_pause_remove(void* user, uint32_t row_id) noexcept
