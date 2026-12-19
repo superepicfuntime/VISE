@@ -4434,10 +4434,8 @@ bool test_pause_order_names_and_quit_icon()
     (void)make_game_ui_api(runtime);
     set_fake_pause_trampolines(true);
     uint32_t quit = 0u, game = 0u, settings = 0u;
-    CHECK(game_ui_pause_plugin_row_add_ordered(runtime, "Quit", 100, VISE_PAUSE_ICON_QUIT_TEXTURE,
-                                               5u, 0u, &quit) == VISE_OK);
-    CHECK(game_ui_pause_plugin_row_add_ordered(runtime, "Game", 0, VISE_PAUSE_ICON_STOCK,
-                                               1u, 0u, &game) == VISE_OK);
+    CHECK(game_ui_pause_plugin_row_add_legacy(runtime, "Quit", 100, VISE_PAUSE_ICON_QUIT, &quit) == VISE_OK);
+    CHECK(game_ui_pause_plugin_row_add_legacy(runtime, "Game", 0, VISE_PAUSE_ICON_GAME, &game) == VISE_OK);
     CHECK(game_ui_pause_plugin_row_add_ordered(runtime, "Settings", 0, VISE_PAUSE_ICON_DEFAULT,
                                                5u, 0u, &settings) == VISE_OK);
     const auto putptr = [](void* base, std::size_t offset, void* value) {
@@ -4470,7 +4468,7 @@ bool test_pause_order_names_and_quit_icon()
     putptr(source.data(), 0x48u, elements[0].data());
     game_ui_pause_parse_array(nullptr, source.data(), nullptr);
     CHECK(g_ps.pause_copies == 3 && g_ps.pause_inserts == 3);
-    CHECK(g_ps.pause_copy_sources[0] == elements[1].data());
+    CHECK(g_ps.pause_copy_sources[0] == elements[5].data());
     CHECK(g_ps.pause_copy_sources[1] == elements[5].data());
     CHECK(g_ps.pause_copy_sources[2] == elements[5].data());
     CHECK(std::strcmp(g_ps.pause_copy_names[0].data(), stock_names[1]) != 0);
@@ -4493,7 +4491,7 @@ bool test_pause_order_names_and_quit_icon()
         putptr(rows[i].data(), 0x170u, children[i].data());
         children[i][0] = labels[i].data();
         putptr(labels[i].data(), 0u, vtable(0x61A2C90u));
-        const auto source_index = i == 6u ? 1u : i >= 7u ? 5u : i;
+        const auto source_index = i >= 6u ? 5u : i;
         put32(labels[i].data(), 0x198u, source_index == 5u ? 0x2226FB22u : 0x12340000u + static_cast<uint32_t>(source_index));
         for (std::size_t j = 0; j < 2; ++j) {
             children[i][j + 1u] = icons[i][j].data();
@@ -4515,6 +4513,58 @@ bool test_pause_order_names_and_quit_icon()
     CHECK(read_u32_test(icons[7][0].data(), 0x190u) == 0xEEEF2841u);
     CHECK(read_u32_test(icons[8][0].data(), 0x190u) == 0x0BC80642u);
     CHECK(read_u32_test(icons[8][1].data(), 0x190u) == 0xBD1D2485u);
+    set_fake_pause_trampolines(false);
+    return true;
+}
+
+bool test_pause_ordered_focus_fallback()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.image_base = 0x140000000ull;
+    runtime.game.pause_is_open = [] { return g_ps.pause_visible; };
+    runtime.pause_symbols_ok = true;
+    game_ui_set_override_ready(runtime, false);
+    game_ui_set_pause_ready(runtime, true);
+    set_fake_pause_trampolines(true);
+    uint32_t id = 0u;
+    CHECK(game_ui_pause_plugin_row_add_legacy(runtime, "Quit", 100, VISE_PAUSE_ICON_QUIT, &id) == VISE_OK);
+    alignas(8) std::array<uint8_t, 0x200> widget{};
+    void* vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + 0x6310470u));
+    std::memcpy(widget.data(), &vtable, sizeof(vtable));
+    runtime.pause_rows[0].widget = widget.data();
+    int selected = 0;
+    game_ui_set_pause_callbacks(runtime, [](void* user, uint32_t) noexcept -> int32_t {
+        ++*static_cast<int*>(user);
+        return 1;
+    }, nullptr, nullptr, &selected);
+    std::array<uint8_t, 16> focus{}, accept{};
+    void* focus_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + 0x6317300u));
+    void* accept_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + 0x6318160u));
+    std::memcpy(focus.data(), &focus_vtable, sizeof(focus_vtable));
+    std::memcpy(accept.data(), &accept_vtable, sizeof(accept_vtable));
+    g_ps.pause_visible = false;
+    game_ui_pause_send(widget.data(), focus.data());
+    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    game_ui_game_thread_tick(runtime);
+    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    game_ui_pause_send(widget.data(), accept.data());
+    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    alignas(8) std::array<uint8_t, 0x38> router{};
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
+    CHECK(selected == 1);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
+    CHECK(selected == 2);
+    std::array<uint8_t, 16> lost{};
+    void* lost_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + 0x6317340u));
+    std::memcpy(lost.data(), &lost_vtable, sizeof(lost_vtable));
+    game_ui_pause_send(widget.data(), lost.data());
+    CHECK(runtime.pause_focused == -1 && runtime.pause_rows[0].widget == widget.data());
+    game_ui_pause_send(widget.data(), focus.data());
+    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
+    CHECK(selected == 3);
     set_fake_pause_trampolines(false);
     return true;
 }
@@ -9729,6 +9779,7 @@ int main()
         !test_pause_parser_detour() || !test_pause_parser_other_arrays() ||
         !test_pause_visibility_predicate() || !test_pause_luau_router_gate() ||
         !test_pause_stock_icons() || !test_pause_order_names_and_quit_icon() ||
+        !test_pause_ordered_focus_fallback() ||
         !test_mission_flag_get() ||
         !test_null_ctx_and_out_param_zeroing() ||
         !test_notice_seconds_and_text_bounds() || !test_notice_cancel_preserves_prompts_on_failure() ||

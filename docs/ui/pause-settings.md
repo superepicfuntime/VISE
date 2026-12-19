@@ -33,7 +33,8 @@ before the parser, and the attached widget tree is walked to map our copies.
   The texture set is `0xF12C8D5E71C5119B`; normal/focus hashes are at `+0x190` on the
   `0x619DBA0` image widget. Quit and Game were confirmed in-game with ViseTweaks.
 - **Focus.** Upstream focus tracking clears cloned highlights on focus loss and close, and
-  gates Accept on visible pause state and the captured router.
+  gates Accept on visible pause state and the captured router. Explicitly ordered or legacy-icon
+  native rows may dispatch Accept from a known focused widget when router capture is unavailable.
 - **Attach walk.** Only a panel is allowed to expose children at `+0x16C`/`+0x170`; a text/leaf
   widget has arbitrary data there. The walk calls the title's own `pause.is_panel` (`0x593240`,
   entry bytes `56 57 48 83 EC 28 48 8D 7C 24 24 48 89 CE 48 89 F9`) and returns for every node it
@@ -50,7 +51,8 @@ before the parser, and the attached widget tree is walked to map our copies.
 `vise_pause_entry_desc_v1` retains its 48-byte ABI 1.5 prefix and appends a
 16-byte icon tail (64 bytes total). Sizes 48..63 use the default Settings
 template; sizes of at least 64 read `icon_kind`, `icon_index`, and `icon_key`.
-Larger future descriptors are accepted. `flags` remains zero.
+Larger future descriptors are accepted. ABI 1.11 adds the optional ordering flag; the fork
+also retains the legacy icon flag for already-released plugins.
 
 - `VISE_PAUSE_ICON_DEFAULT` (0) clones Settings, stock child 5.
 - `VISE_PAUSE_ICON_NONE` (1) returns `VISE_ERR_NOT_SUPPORTED`: hiding a pause
@@ -59,6 +61,7 @@ Larger future descriptors are accepted. `flags` remains zero.
   its icon. The custom label replaces text hashes found on that template.
 - `VISE_PAUSE_ICON_KEY` (3) returns `VISE_ERR_NOT_SUPPORTED` for every key.
 - Fork-only `VISE_PAUSE_ICON_QUIT_TEXTURE` (8) selects the verified stock Quit texture.
+  Legacy icon descriptors clone Settings and change only icon leaves, preserving native row actions.
 
 Use a host with ABI minor 9 or later for icon selection. Older hosts accept
 the descriptor prefix and retain their default Settings icon. An older
