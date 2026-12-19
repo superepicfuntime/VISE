@@ -56,7 +56,9 @@ template; without the legacy icon flag, sizes of at least 64 read `icon_kind`,
 the optional ordering flag. A 64-byte descriptor with `VISE_PAUSE_ENTRY_ICON`
 uses the legacy layout: order at offset 48 and legacy icon at offset 56. The
 current layout stores those fields after the 64-byte upstream descriptor at
-offsets 64 and 72; the legacy flag is retained for already-released fork plugins.
+offsets 64 and 72. Only exact 56-byte order-only and 64-byte icon descriptors
+use legacy offsets. Legacy-only backends support ordering through the icon
+descriptor but do not advertise `pause_menu_order` or `pause_menu_quit_icon`.
 
 - `VISE_PAUSE_ICON_DEFAULT` (0) clones Settings, stock child 5.
 - `VISE_PAUSE_ICON_NONE` (1) returns `VISE_ERR_NOT_SUPPORTED`: hiding a pause
@@ -81,8 +83,10 @@ router still follows the original path. An Accept never establishes router owner
 Custom-page commands require the captured router. The router's three binding-list
 counts must also match its focus-time stamp.
 Returning from a custom page restores the index but requires fresh focus to arm Accept.
-Closing Pause clears focus, router ownership, and cached widget pointers,
-including on the game-thread tick.
+Ordered rows retain widget associations across visibility changes until the next
+pause-list attachment. Rebuilding discards all previous associations, even when
+the new list contains fewer rows. A closed-menu tick alone does not clear ordered
+focus; focus loss on the ordered widget or stock Settings while hidden clears it.
 The visibility check uses the live `0x052295A0` layout (`+0x1C`, `+0x20`, `+0x22`).
 
 ### Guarded pause-menu save bridge
@@ -93,7 +97,10 @@ check the matching core build and guard the call. See `core/include/vise/core_ru
 the action contract. Native calls require the title thread TLS context; the write-counter
 query does not. A zero native result refuses a save request; status reads can legitimately
 return zero. A request or counter change alone is not proof of a persisted save; plugins must
-verify the save separately.
+verify the save separately. During a supported `holdGameSaves` interval, a
+request returns accepted with `*out = 1` and enters the existing deferred queue
+instead of calling the handler. Held requests can be dropped before replay.
+Status and counter queries remain live.
 
 ## Settings rows
 
