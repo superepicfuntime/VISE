@@ -16,6 +16,7 @@
 
 #if VISE_TEST_WIN64
 #  include <tlhelp32.h>
+#  include "../../core/src/hook_memory.hpp"
 #endif
 
 namespace {
@@ -693,6 +694,34 @@ bool test_win64_incomplete_thread_enumeration_refused()
     return true;
 }
 
+bool test_win64_kernel_thread_record()
+{
+    using vise::core::hook_memory::kernel_only_thread_record;
+    std::array<uint8_t, 512> record{};
+    const auto set = [&record](std::size_t at, auto value) {
+        std::memcpy(record.data() + at, &value, sizeof(value));
+    };
+    constexpr DWORD pid = 1234u, tid = 5678u;
+    set(0x50u, static_cast<uintptr_t>(pid));
+    set(4u, 2u);
+    constexpr std::size_t thread = 0x100u;
+    set(thread + 40u, static_cast<uintptr_t>(pid));
+    set(thread + 48u, static_cast<uintptr_t>(tid));
+    CHECK(kernel_only_thread_record(record, pid, tid));
+    CHECK(!kernel_only_thread_record(record, pid, tid + 1u));
+    CHECK(!kernel_only_thread_record(record, pid + 1u, tid));
+    CHECK(!kernel_only_thread_record(std::span<const uint8_t>(record.data(), 0x120u), pid, tid));
+    set(thread + 32u, static_cast<uintptr_t>(0x12340000u));
+    CHECK(!kernel_only_thread_record(record, pid, tid));
+    set(thread + 32u, static_cast<uintptr_t>(0u));
+    set(thread + 40u, static_cast<uintptr_t>(pid + 1u));
+    CHECK(!kernel_only_thread_record(record, pid, tid));
+    set(thread + 40u, static_cast<uintptr_t>(pid));
+    set(4u, 0u);
+    CHECK(!kernel_only_thread_record(record, pid, tid));
+    return true;
+}
+
 #endif // VISE_TEST_WIN64
 
 } // namespace
@@ -715,6 +744,8 @@ int main()
     if (!test_win64_restore_and_flush_failures())
         return 1;
     if (!test_win64_incomplete_thread_enumeration_refused())
+        return 1;
+    if (!test_win64_kernel_thread_record())
         return 1;
 #endif
     std::puts("VISE near hook tests passed");

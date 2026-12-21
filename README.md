@@ -76,6 +76,8 @@ On [VODKA 0.7.0](https://github.com/skuza-oss/vodka/blob/v0.7.0/README.md#mods),
 
 > **Verify it worked:** After launching once, a `vise.log` file appears next to your runner `.exe`. You should see `matched target image: build='1.0.2.1'` and, if you installed the trainer, `loaded plugin 'vise-menu.asi'`.
 
+**Steam overlay (Windows):** VISE automatically leaves the shared DXGI/D3D12 hooks untouched when Steam's renderer is loaded, preventing a loading-screen stall. VISE Menu still uses its external D3D11 overlay; in-process HUDs that require VISE's DX12 hook are unavailable during that launch. `frame_gen_compat = off` in `vise.ini` explicitly overrides this protection.
+
 ### Linux (`PengVIn` / `xmem` / Linux Vesper)
 
 1. Extract **`VISE-Runner-Bundle-*-windows-x64.zip`** *(for **PengVIn** Proton/Wine `run.sh` with full DX12 overlay)* or **`VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz`** *(for native Linux ELF `pengvin` / `xmem`)* from [**Releases**](https://github.com/letilav0/VISE/releases/latest), then run the 1-step installer:

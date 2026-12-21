@@ -11,13 +11,14 @@ namespace vise::core {
 //     host, or the host is the VODKA runner, leave the shared dxgi.dll /
 //     d3d12.dll vtables alone — unless an in-process overlay is required
 //     (a loaded ViceHook .asi such as Kerosene, or a HUD/UI callback registered
-//     during plugin init). Those draw through vise_core's DX12 overlay, so
-//     automatic keeps the shared hook and frame generation stays off. VISE
-//     Menu on its external D3D11 overlay does not set that flag. Set safe to
-//     prefer frame generation over the in-process ViceHook overlay.
+//     during plugin init), unless Steam's overlay is loaded. Those draw through
+//     vise_core's DX12 overlay, so automatic normally keeps the shared hook and
+//     frame generation stays off. Steam's overlay takes precedence over in-process
+//     consumers; VISE Menu keeps its external D3D11 overlay.
 //   safe: never patch those shared vtables, even when a ViceHook overlay
 //     plugin is loaded.
-//   off: always patch them. DLSS-G / FSR frame generation then stays off.
+//   off: always patch them, even when Steam's overlay is loaded. This is an
+//     explicit override; DLSS-G / FSR frame generation then stays off.
 enum class FrameGenCompatMode : std::uint8_t {
     automatic = 0,
     safe = 1,
@@ -61,6 +62,7 @@ struct FrameGenSignals {
     // in-process DX12 overlay. automatic then patches the shared vtables even
     // when frame generation is present. safe ignores this flag.
     bool in_process_overlay_required = false;
+    bool steam_overlay_loaded = false;
 };
 
 // A preloaded compatibility bridge registers a HUD forwarder even without an
@@ -87,6 +89,14 @@ inline constexpr std::size_t frame_gen_slot_count = 5u;
 [[nodiscard]] constexpr bool is_frame_gen_safe_skip(std::uint32_t hr) noexcept
 {
     return hr == frame_gen_safe_skip_hr;
+}
+
+[[nodiscard]] constexpr const char* steam_overlay_skip_message() noexcept
+{
+    return "Steam overlay detected: VISE did not patch the shared DXGI/D3D12 "
+           "vtables so the game can keep loading; VISE Menu keeps drawing on its "
+           "external D3D11 overlay. In-process HUD/overlay callbacks are unavailable. "
+           "Set frame_gen_compat = off in vise.ini to force the shared hooks.";
 }
 
 [[nodiscard]] constexpr const char* frame_gen_safe_skip_message() noexcept
@@ -197,6 +207,13 @@ inline constexpr std::size_t frame_gen_slot_count = 5u;
     return frame_gen_ascii_ieq(base.substr(base.size() - kSuffix.size()), kSuffix);
 }
 
+[[nodiscard]] constexpr bool steam_overlay_module_name(std::string_view file_name) noexcept
+{
+    const auto base = frame_gen_base_name(file_name);
+    return frame_gen_ascii_ieq(base, "gameoverlayrenderer64.dll") ||
+           frame_gen_ascii_ieq(base, "gameoverlayrenderer.dll");
+}
+
 // Accepts auto, automatic, safe, off. On failure `out` is left unchanged.
 [[nodiscard]] constexpr bool frame_gen_compat_from_text(std::string_view text,
                                                        FrameGenCompatMode& out) noexcept
@@ -236,6 +253,8 @@ inline constexpr std::size_t frame_gen_slot_count = 5u;
         return FrameGenInstallDecision::hook_shared_vtable;
     // The user asked for frame generation, including over Kerosene.
     if (signals.mode == FrameGenCompatMode::safe)
+        return FrameGenInstallDecision::skip_shared_vtable;
+    if (signals.steam_overlay_loaded)
         return FrameGenInstallDecision::skip_shared_vtable;
     // automatic: skip only when frame generation is in play and nothing needs
     // vise_core's in-process DX12 overlay. A ViceHook plugin keeps the hook.

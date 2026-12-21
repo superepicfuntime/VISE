@@ -689,6 +689,8 @@ FrameGenSignals query_frame_gen_signals(FrameGenCompatMode mode) noexcept
     signals.module_loaded = frame_gen_module_is_loaded();
     signals.module_beside_host = frame_gen_module_is_beside_host();
     signals.host_is_vodka_runner = host_is_vodka_runner();
+    signals.steam_overlay_loaded = GetModuleHandleW(L"gameoverlayrenderer64.dll") != nullptr ||
+                                   GetModuleHandleW(L"gameoverlayrenderer.dll") != nullptr;
     return signals;
 }
 

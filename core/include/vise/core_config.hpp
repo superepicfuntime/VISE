@@ -55,7 +55,8 @@ struct CoreConfig {
     // auto is the default. Frame generation stays enableable when nothing needs
     // the in-process DX12 overlay (VISE Menu draws on the external D3D11
     // overlay). A loaded ViceHook overlay plugin keeps the shared hook instead,
-    // so Kerosene does not go invisible on Bogdy or VODKA.
+    // so Kerosene does not go invisible on Bogdy or VODKA, unless Steam's
+    // overlay is present; it takes precedence to avoid a shared-hook startup stall.
     FrameGenCompatMode frame_gen_compat = FrameGenCompatMode::automatic;
     // Set false in vise.ini to disable hooking xgameruntime.dll story-save blobs
     // (workaround for runners whose save subsystem rejects external runtime hooks).

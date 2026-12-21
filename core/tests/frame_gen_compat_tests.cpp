@@ -91,7 +91,21 @@ void test_install_decisions()
         s.mode = FrameGenCompatMode::off;
         s.host_is_vodka_runner = true;
         s.module_loaded = true;
+        s.steam_overlay_loaded = true;
+        s.in_process_overlay_required = true;
         CHECK(decide_frame_gen_install(s) == FrameGenInstallDecision::hook_shared_vtable);
+    }
+    // Steam's own renderer takes precedence over in-process HUDs in auto.
+    {
+        FrameGenSignals s{};
+        s.mode = FrameGenCompatMode::automatic;
+        s.steam_overlay_loaded = true;
+        CHECK(decide_frame_gen_install(s) == FrameGenInstallDecision::skip_shared_vtable);
+        s.in_process_overlay_required = true;
+        CHECK(decide_frame_gen_install(s) == FrameGenInstallDecision::skip_shared_vtable);
+        s.host_is_vodka_runner = true;
+        s.module_loaded = true;
+        CHECK(decide_frame_gen_install(s) == FrameGenInstallDecision::skip_shared_vtable);
     }
 }
 
@@ -110,6 +124,9 @@ void test_module_and_slot_classification()
     CHECK(frame_gen_host_is_vodka_runner("vodka-0.7.7.exe"));
     CHECK(!frame_gen_host_is_vodka_runner("vodka-launcher.exe"));
     CHECK(!frame_gen_host_is_vodka_runner("victory-amd.exe"));
+    CHECK(steam_overlay_module_name("C:\\Steam\\gameoverlayrenderer64.dll"));
+    CHECK(steam_overlay_module_name("GAMEOVERLAYRENDERER.DLL"));
+    CHECK(!steam_overlay_module_name("gameoverlayui.exe"));
 
     // In safe-skip mode, raw dxgi/d3d12 slots are refused while Streamline proxy slots are allowed.
     CHECK(!frame_gen_may_patch_slot(FrameGenInstallDecision::skip_shared_vtable,

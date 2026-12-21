@@ -5,6 +5,8 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <iterator>
 
 namespace vise::core::hook_memory {
@@ -30,7 +32,77 @@ HANDLE open_patch_lock(DWORD pid) noexcept
 // stalling the thread that asked for it.
 constexpr DWORD patch_lock_wait_ms = 2000u;
 
+// SystemProcessInformation: the fixed process header varies between Windows
+// versions. The PID is stable at +0x50; locate the 80-byte thread records by
+// their ClientId pair instead of assuming a header size or reading past a record.
+constexpr std::size_t process_id_offset = 0x50u;
+constexpr std::size_t thread_search_offset = 0xB8u;
+constexpr std::size_t thread_record_size = 80u;
+constexpr std::size_t thread_start_offset = 32u;
+constexpr std::size_t thread_client_offset = 40u;
+
+template <typename T>
+T read_value(std::span<const uint8_t> data, std::size_t offset) noexcept
+{
+    T value{};
+    if (offset <= data.size() && sizeof(value) <= data.size() - offset)
+        std::memcpy(&value, data.data() + offset, sizeof(value));
+    return value;
+}
+
+using QuerySystemFn = LONG(WINAPI*)(ULONG, void*, ULONG, ULONG*);
+
+bool kernel_only_thread(DWORD pid, DWORD tid) noexcept
+{
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto query = reinterpret_cast<QuerySystemFn>(
+        ntdll ? GetProcAddress(ntdll, "NtQuerySystemInformation") : nullptr);
+    if (query == nullptr)
+        return false;
+
+    // The process-wide patch mutex is held. Keep this off the heap: another
+    // suspended thread may own the allocator lock. The same DLL is serialized.
+    static std::array<uint8_t, 1024u * 1024u> buffer{};
+    ULONG size = 0u;
+    if (query(5u, buffer.data(), static_cast<ULONG>(buffer.size()), &size) != 0 ||
+        size == 0u || size > buffer.size())
+        return false;
+
+    std::size_t offset = 0u;
+    while (offset + sizeof(ULONG) <= size) {
+        const auto data = std::span<const uint8_t>(buffer.data() + offset, size - offset);
+        const auto next = read_value<ULONG>(data, 0u);
+        const auto record_size = next != 0u && next <= data.size() ? static_cast<std::size_t>(next) : data.size();
+        if (read_value<uintptr_t>(data, process_id_offset) == pid)
+            return kernel_only_thread_record(data.first(record_size), pid, tid);
+        if (next == 0u || next > data.size())
+            break;
+        offset += next;
+    }
+    return false;
+}
+
 } // namespace
+
+bool kernel_only_thread_record(std::span<const uint8_t> process_record, DWORD pid, DWORD tid) noexcept
+{
+    if (process_record.size() < thread_search_offset + thread_record_size ||
+        read_value<uintptr_t>(process_record, process_id_offset) != pid)
+        return false;
+    const auto count = read_value<ULONG>(process_record, sizeof(ULONG));
+    if (count == 0u)
+        return false;
+    for (std::size_t offset = thread_search_offset;
+         offset <= process_record.size() - thread_record_size; offset += sizeof(uintptr_t)) {
+        const auto owner = read_value<uintptr_t>(process_record, offset + thread_client_offset);
+        const auto id = read_value<uintptr_t>(process_record, offset + thread_client_offset + sizeof(uintptr_t));
+        if (owner == pid && id == tid) {
+            const auto start = read_value<uintptr_t>(process_record, offset + thread_start_offset);
+            return start == 0u;
+        }
+    }
+    return false;
+}
 
 // false: a thread could not be listed or suspended; none is left suspended.
 bool OtherThreadsSuspended::suspend() noexcept
@@ -131,8 +203,17 @@ bool OtherThreadsSuspended::suspend_one(DWORD pid, DWORD id) noexcept
     HANDLE thread = OpenThread(SYNCHRONIZE | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
                                    THREAD_QUERY_LIMITED_INFORMATION,
                                FALSE, id);
-    if (thread == nullptr)
-        return GetLastError() == ERROR_INVALID_PARAMETER; // no thread has this id now
+    if (thread == nullptr) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_INVALID_PARAMETER)
+            return true; // no thread has this id now
+        // A runner can leave a kernel-only thread in its snapshot. It has no
+        // user-mode start address, cannot execute the patch target, and Windows
+        // refuses even THREAD_QUERY_LIMITED_INFORMATION for it. Never skip an
+        // ordinary inaccessible thread: fail closed if its record is absent or
+        // reports any user-mode start address.
+        return error == ERROR_ACCESS_DENIED && kernel_only_thread(pid, id);
+    }
     const DWORD owner = GetProcessIdOfThread(thread);
     if (owner != pid) {
         // Another process's thread reusing the id means ours has exited;

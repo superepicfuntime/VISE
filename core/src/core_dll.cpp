@@ -9935,10 +9935,14 @@ private:
                 overlay_cfg.in_process_overlay_required =
                     vise::core::frame_gen_overlay_required(manager.has_vicehook_plugins(),
                         core.hud_count(), vicehook_hud_callbacks, core.ui_count());
+                const auto frame_gen_signals =
+                    vise::core::query_frame_gen_signals(overlay_cfg.frame_gen_compat);
                 if (overlay_cfg.frame_gen_compat == vise::core::FrameGenCompatMode::automatic &&
-                    overlay_cfg.in_process_overlay_required &&
-                    vise::core::frame_gen_stack_detected(
-                        vise::core::query_frame_gen_signals(overlay_cfg.frame_gen_compat))) {
+                    frame_gen_signals.steam_overlay_loaded) {
+                    log(VISE_LOG_INFO, vise::core::steam_overlay_skip_message());
+                } else if (overlay_cfg.frame_gen_compat == vise::core::FrameGenCompatMode::automatic &&
+                           overlay_cfg.in_process_overlay_required &&
+                           vise::core::frame_gen_stack_detected(frame_gen_signals)) {
                     log(VISE_LOG_INFO,
                         "Frame generation stack detected while in-process overlay consumers are active; "
                         "keeping DX12 overlay enabled (set frame_gen_compat = safe in vise.ini to "
@@ -10072,7 +10076,13 @@ private:
                                     // keeps drawing on its external D3D11 overlay.
                                     core.set_overlay_enabled(false);
                                     overlay_teardown.reset();
-                                    log(VISE_LOG_INFO, vise::core::frame_gen_safe_skip_message());
+                                    const auto signals =
+                                        vise::core::query_frame_gen_signals(overlay_cfg.frame_gen_compat);
+                                    log(VISE_LOG_INFO,
+                                        signals.mode == vise::core::FrameGenCompatMode::automatic &&
+                                                signals.steam_overlay_loaded
+                                            ? vise::core::steam_overlay_skip_message()
+                                            : vise::core::frame_gen_safe_skip_message());
                                     return;
                                 }
                                 if (vise::core::overlay_device_failure_is_transient(hr_bits)) {

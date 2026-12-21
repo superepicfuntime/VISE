@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- **Windows runner startup:** VISE no longer refuses to install its script hook when Windows lists an inaccessible kernel-only thread with no user-mode start address. Ordinary inaccessible threads still fail closed.
+- **Steam overlay compatibility:** automatic mode leaves the shared DXGI/D3D12 hooks untouched when Steam's renderer is loaded, even if a VISE HUD is registered. VISE Menu keeps its external D3D11 overlay; `frame_gen_compat = off` remains an explicit override.
+
 ### Fixed
 
 - **Script watch: settled `require()` modules no longer resolved on every 250 ms poll (`plugins/luau/src/plugin.cpp`):** the module fingerprint cache keeps each module's resolved path and the size and write time one `GetFileAttributesExW` (`lstat` elsewhere) returns; a settled module whose attributes still match reuses its version, and a link, reparse point, missing file or any change takes the full resolve and read as before. A script with 64 modules spent 19-24 ms of the game thread on each poll (about 0.3 ms a module for the per-folder link checks on Windows), four times a second; measured 24.3 ms to 1.8 ms a poll in the offline host.
@@ -63,7 +66,6 @@ Full release notes: [`docs/releases/v0.9.1.md`](docs/releases/v0.9.1.md).
 - **Stretched DX12 Overlay, ABI 1.10 HUD Canvas/Clip Polish & Unfocused Menu Banner (`core/`, `plugins/vise-menu/`, #342, #363):** maps DX12 ImGui vertices and clip rects per axis in stretched windows, flushes retired canvases and preserves clip nesting order, rasterizes the banner title at high resolution, and keeps the D3D11 overlay visible while unfocused.
 - **Tracker Removal Scope, Cutout Texture Mips & `.zcd` Channel Padding (`plugins/vise-menu/`, `scripts/stream-texture/dgtex.py`, `scripts/stream-anim/zcd_write.py`, #355, #364):** limits automatic tracker removal strictly to spawned vehicles (leaving street-car warps and garage entries untouched), preserves cutout colour in BC mips at ≤128 px via alpha dilation, and pads `.zcd` channel lists with `track_count << 2`.
 - **VODKA Standby, XInput Chaining, Kerosene Keyboard Input & Compiler/CI Fixes (`core/`, `compat/vicehook/`, `plugins/vise-menu/`, #317, #353):** preserves VODKA standby and avoids XInput chain deadlocks, keeps keyboard input behind Kerosene text guards, fixes GCC 15 and Windows `clang-cl` `-Werror` warnings, and keeps Luau gameplay framework tests off frozen `vise`.
-
 ## [0.9.0] - 2026-12-19
 
 Full release notes: [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md).

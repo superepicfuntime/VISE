@@ -46,6 +46,8 @@ struct PatchResult {
     bool ok() const noexcept { return error == nullptr; }
 };
 
+bool kernel_only_thread_record(std::span<const uint8_t> process_record, DWORD pid, DWORD tid) noexcept;
+
 void* alloc_near(std::uintptr_t target, std::size_t size = block_size) noexcept;
 void write_abs_jmp64(uint8_t* dst, std::uintptr_t address) noexcept;
 uint64_t read_code_word(std::uintptr_t word_addr) noexcept;
