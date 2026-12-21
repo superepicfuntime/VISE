@@ -12,11 +12,22 @@
 #    define NOMINMAX
 #  endif
 #  include <Windows.h>
+// K32EnumProcessModules lives in kernel32 on Win7+. psapi.h maps the
+// EnumProcessModules declaration onto it when PSAPI_VERSION is 2.
+#  if defined(PSAPI_VERSION) && PSAPI_VERSION < 2
+#    undef PSAPI_VERSION
+#  endif
+#  ifndef PSAPI_VERSION
+#    define PSAPI_VERSION 2
+#  endif
+#  include <psapi.h>
+#  include <vise/call_hook.hpp>
 #  include "hook_memory.hpp"
 #else
 #  define VISE_VFS_STREAM_WIN64 0
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -214,6 +225,58 @@ Fn addr_to_fn(uintptr_t addr) noexcept {
     return fn;
 }
 
+// Preserve packfile external texture dependency metadata for loose .zdr drawable
+// overrides (1.0.2.1): RawStreamer returns -1 for collection virtual +0x1D8 (type 9),
+// so RegisterStreamingFile skips marking dependency bits and later dependency lookup
+// at 0x0528F310 reads the RawStreamer handle instead of the stock RPF handle.
+constexpr uint32_t kDrawableType = 2u;
+constexpr uintptr_t kRvaDependencyReadCall = 0x0528F310u;
+constexpr uintptr_t kRvaRegisterDependencies = 0x0518C3E0u;
+
+using GetHandleFn = void (*)(uint32_t*, uint32_t);
+using RegisterDependenciesFn = void (*)(uint32_t, uint32_t, void*);
+
+vise::core::CallHook g_dependency_hook;
+std::atomic<void*> g_original_get_handle{nullptr};
+
+// Indexed by matched_raw_idx (< 0xFFFF): high 32 bits = assigned_str_idx, low 32 bits = stock RPF handle.
+std::array<std::atomic<uint64_t>, 0xFFFFu> g_stock_handles{};
+
+void dependency_get_handle_detour(uint32_t* out, uint32_t slot) noexcept {
+    auto original = addr_to_fn<GetHandleFn>(
+        reinterpret_cast<uintptr_t>(g_original_get_handle.load(std::memory_order_acquire)));
+    if (original == nullptr) {
+        return;
+    }
+    original(out, slot);
+    const StreamCall call;
+    if (!call || out == nullptr || *out >= g_stock_handles.size()) {
+        return;
+    }
+    const uint64_t saved = g_stock_handles[*out].load(std::memory_order_acquire);
+    if (static_cast<uint32_t>(saved >> 32u) == slot && (static_cast<uint32_t>(saved) >> 16u) != 0u) {
+        *out = static_cast<uint32_t>(saved);
+    }
+}
+
+void seh_register_stock_dependencies(uintptr_t game_base,
+                                     uint32_t assigned_str_idx,
+                                     uint32_t stock_handle,
+                                     void* stock_collection) noexcept {
+    if (game_base == 0u || stock_collection == nullptr) {
+        return;
+    }
+#if defined(_MSC_VER)
+    __try {
+#endif
+        const auto register_deps = addr_to_fn<RegisterDependenciesFn>(game_base + kRvaRegisterDependencies);
+        register_deps(assigned_str_idx, stock_handle, stock_collection);
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+#endif
+}
+
 // The detour reads from the same few game structures for every file the game
 // registers; see ReadableRegions for why their regions are remembered.
 ReadableRegions g_readable_regions;
@@ -275,6 +338,31 @@ bool safe_read_u32(uintptr_t addr, uint32_t& out) noexcept {
     return safe_read_bytes(addr, &out, sizeof(out));
 }
 
+bool image_code_is_executable(uintptr_t base) noexcept {
+    // Header pages of a real image are read-only. Probe a known .text RVA so a
+    // read-only copy of the same PE (VODKA maps one) cannot match.
+    if (base > std::numeric_limits<uintptr_t>::max() - kRvaRegisterStreamingFile) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(base + kRvaRegisterStreamingFile), &mbi,
+                      sizeof(mbi))) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+        return false;
+    }
+    switch (mbi.Protect & 0xFFu) {
+    case PAGE_EXECUTE:
+    case PAGE_EXECUTE_READ:
+    case PAGE_EXECUTE_READWRITE:
+    case PAGE_EXECUTE_WRITECOPY:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool match_scarlett_image_at(uintptr_t base) noexcept {
     IMAGE_DOS_HEADER dos{};
     if (!safe_read_bytes(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
@@ -292,7 +380,72 @@ bool match_scarlett_image_at(uintptr_t base) noexcept {
         return false;
     }
     return nt.OptionalHeader.SizeOfImage == kScarlettImageSize &&
-           nt.FileHeader.TimeDateStamp == kScarlettTimestamp;
+           nt.FileHeader.TimeDateStamp == kScarlettTimestamp &&
+           image_code_is_executable(base);
+}
+
+uintptr_t first_matching_module(const HMODULE* mods, size_t count) noexcept {
+    if (mods == nullptr) {
+        return 0u;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mods[i]);
+        if (base != 0u && match_scarlett_image_at(base)) {
+            return base;
+        }
+    }
+    return 0u;
+}
+
+// Loaded modules, not a raw address walk. Returns 0 when the list is empty or
+// the call fails so the caller can fall through without treating that as a miss.
+uintptr_t find_loaded_scarlett_module() noexcept {
+    constexpr size_t kStackModules = 1024u;
+    constexpr size_t kMaxModules = 65536u;
+    HMODULE mods[kStackModules]{};
+    static_assert(sizeof(mods) == kStackModules * sizeof(HMODULE));
+    static_assert(sizeof(mods) <= static_cast<size_t>(std::numeric_limits<DWORD>::max()));
+
+    DWORD need = 0;
+    if (K32EnumProcessModules(GetCurrentProcess(), mods, static_cast<DWORD>(sizeof(mods)), &need) == FALSE ||
+        need == 0u) {
+        return 0u;
+    }
+
+    const size_t stacked = std::min(kStackModules, static_cast<size_t>(need / sizeof(HMODULE)));
+    if (need <= static_cast<DWORD>(sizeof(mods))) {
+        return first_matching_module(mods, stacked);
+    }
+
+    const uintptr_t early = first_matching_module(mods, stacked);
+    if (early != 0u) {
+        return early;
+    }
+
+    size_t slots = static_cast<size_t>(need / sizeof(HMODULE));
+    if (slots > kMaxModules) {
+        slots = kMaxModules;
+    }
+    if (slots == 0u) {
+        return 0u;
+    }
+
+    try {
+        std::vector<HMODULE> buf(slots);
+        const size_t bytes = buf.size() * sizeof(HMODULE);
+        if (bytes == 0u || bytes > static_cast<size_t>(std::numeric_limits<DWORD>::max())) {
+            return 0u;
+        }
+        DWORD need2 = 0;
+        if (K32EnumProcessModules(GetCurrentProcess(), buf.data(), static_cast<DWORD>(bytes), &need2) == FALSE ||
+            need2 == 0u) {
+            return 0u;
+        }
+        const size_t count = std::min(buf.size(), static_cast<size_t>(need2 / sizeof(HMODULE)));
+        return first_matching_module(buf.data(), count);
+    } catch (...) {
+        return 0u;
+    }
 }
 
 uintptr_t find_scarlett_game_base() noexcept {
@@ -308,6 +461,18 @@ uintptr_t find_scarlett_game_base() noexcept {
         return kDefaultBase;
     }
 
+    // VODKA maps a read-only copy of this PE below the running larp-image DLL.
+    // The loader list names the live module. A failed or empty enum falls
+    // through to the walk and is not itself a cached miss.
+    const uintptr_t loaded = find_loaded_scarlett_module();
+    if (loaded != 0u) {
+        s_cached_base.store(loaded, std::memory_order_relaxed);
+        return loaded;
+    }
+
+    // Non-LDR loaders never show up above. Prefer a MEM_IMAGE mapping, and
+    // keep the first other executable mapping for a manual map.
+    uintptr_t plain_match = 0u;
     uintptr_t cursor = 0x10000u;
     constexpr uintptr_t kMaxUserAddr = 0x00007FFFFFFF0000ULL;
     while (cursor < kMaxUserAddr) {
@@ -322,15 +487,22 @@ uintptr_t find_scarlett_game_base() noexcept {
         }
         if (mbi.State == MEM_COMMIT &&
             reinterpret_cast<uintptr_t>(mbi.AllocationBase) == region_base &&
-            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u) {
-            if (match_scarlett_image_at(region_base)) {
+            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u &&
+            match_scarlett_image_at(region_base)) {
+            if (mbi.Type == MEM_IMAGE) {
                 s_cached_base.store(region_base, std::memory_order_relaxed);
                 return region_base;
+            }
+            if (plain_match == 0u) {
+                plain_match = region_base;
             }
         }
         cursor = next;
     }
-    return 0u;
+    if (plain_match != 0u) {
+        s_cached_base.store(plain_match, std::memory_order_relaxed);
+    }
+    return plain_match;
 }
 
 // The trampoline pushes nonvolatile registers before resuming the original
@@ -448,8 +620,12 @@ bool seh_query_collection_asset(GetCollectionFn fn_get_collection,
                                 uintptr_t game_base,
                                 uint32_t handle,
                                 StreamAssetMeta* out_meta,
-                                bool read_resource_version = false) noexcept {
+                                bool read_resource_version = false,
+                                void** out_collection = nullptr) noexcept {
     *out_meta = StreamAssetMeta{};
+    if (out_collection != nullptr) {
+        *out_collection = nullptr;
+    }
     if (fn_get_collection == nullptr || game_base == 0u) {
         return false;
     }
@@ -504,6 +680,9 @@ bool seh_query_collection_asset(GetCollectionFn fn_get_collection,
                 out_meta->is_resource = (info[0] & 0x7FFFFFF0u) != 0u;
                 out_meta->resource_version = ((info[0] & 0xFu) << 4u) | (info[1] & 0xFu);
             }
+        }
+        if (out_collection != nullptr) {
+            *out_collection = col;
         }
         return true;
 #if defined(_MSC_VER)
@@ -841,6 +1020,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
     uint64_t matched_gen = 0u;
     uint16_t matched_raw_idx = kInvalidRawEntryIndex;
     uint32_t matched_type_id = kInvalidFileTypeId;
+    void* stock_collection = nullptr;
     std::string matched_path;
 
     if (index->enabled() && index->has_bound_entries()) {
@@ -861,8 +1041,9 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             &matched_gen) &&
                         matched_raw_idx != kInvalidRawEntryIndex) {
                         StreamAssetMeta stock{}, loose{};
-                        if (!is_mount_only_stream_type(meta.file_type_id) ||
-                            (seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true) &&
+                        if ((meta.file_type_id != kDrawableType && !is_mount_only_stream_type(meta.file_type_id)) ||
+                            (seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true,
+                                                        &stock_collection) &&
                              seh_query_collection_asset(fn_get_collection, game_base, matched_raw_idx, &loose, true) &&
                              matches_map_override(stock, loose))) {
                             effective_handle = matched_raw_idx;
@@ -871,9 +1052,11 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             index->mark_entry_state_if_generation(
                                 matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount);
                         } else {
+                            index->mark_entry_state_if_generation(
+                                matched_gen, matched_entry_idx, StreamEntryState::Failed);
                             emit_stream_log(log_fn, log_user, StreamEventKind::SyncError,
                                             matched_path.c_str(),
-                                            "map override requires matching stock hash64 and RSC8 version");
+                                            "map/drawable override requires matching stock hash64 and RSC8 version");
                         }
                     }
                 }
@@ -902,6 +1085,12 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                 emit_stream_log(log_fn, log_user, StreamEventKind::SyncError,
                                 matched_path.c_str(), "mount override returned an invalid streaming index");
                 return result;
+            }
+            if (matched_type_id == kDrawableType && stock_collection != nullptr &&
+                matched_raw_idx < g_stock_handles.size()) {
+                const uint64_t saved = (uint64_t{assigned_str_idx} << 32u) | uint64_t{handle};
+                g_stock_handles[matched_raw_idx].store(saved, std::memory_order_release);
+                seh_register_stock_dependencies(game_base, assigned_str_idx, handle, stock_collection);
             }
             index->mark_entry_state_if_generation(
                 matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, assigned_str_idx);
@@ -1100,12 +1289,24 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
         return StreamHookInstallResult::ProtectFailed;
     }
 
+    constexpr std::array<uint8_t, 5> kExpectedDependencyReadCall{0xE8u, 0xDBu, 0x0Eu, 0xBEu, 0xFFu};
+    std::string dep_error;
+    const bool dep_hook_installed = g_dependency_hook.install(
+        reinterpret_cast<void*>(base + kRvaDependencyReadCall),
+        reinterpret_cast<void*>(&dependency_get_handle_detour),
+        kExpectedDependencyReadCall,
+        g_original_get_handle,
+        &dep_error);
+
     std::array<uint8_t, kStreamJumpSize> jump{0xE9u};
     std::memcpy(jump.data() + 1u, &displacement, sizeof(displacement));
     auto* const target = reinterpret_cast<uint8_t*>(target_addr);
     const auto patch = hook_memory::patch_code(
         target, kExpectedRegisterPrologue, 0u, jump, &g_stream_hook.trampoline, code->original.data());
     if (!patch.committed) {
+        if (dep_hook_installed) {
+            (void)g_dependency_hook.uninstall();
+        }
         (void)RtlDeleteFunctionTable(&code->function);
         set_detail_msg(out_detail, patch.error);
         return patch.differs_at == hook_memory::no_difference
@@ -1312,6 +1513,12 @@ bool StreamHook::uninstall() noexcept {
         return true;
     }
     g_stream_hook.installed.store(false, std::memory_order_release);
+    if (g_dependency_hook.installed()) {
+        (void)g_dependency_hook.uninstall();
+    }
+    for (auto& slot : g_stock_handles) {
+        slot.store(0u, std::memory_order_release);
+    }
     if (g_stream_hook.patch_addr != nullptr) {
         const auto result = hook_memory::patch_code(
             g_stream_hook.patch_addr, g_stream_hook.jump, 0u,

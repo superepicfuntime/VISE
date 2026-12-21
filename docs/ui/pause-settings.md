@@ -33,12 +33,8 @@ before the parser, and the attached widget tree is walked to map our copies.
 - **Mod-row order.** Native plugins may request a signed order through the fork's ABI 1.11
   `pause_menu_order` extension. Smaller values appear first after the stock rows; the default is
   zero, and equal values keep their existing slot order. Changes appear on the next menu build.
-  The optional `pause_menu_select_passthrough` capability advertises that default-priority
-  native rows pass a zero selection result through to the game's copied Settings action.
-  Explicitly ordered rows remain consumed. Plugins can query this instead of guessing by ABI minor.
 - **Mod-row icons.** Upstream ABI 1.9 clones stock rows 0..5, preserving their native icons.
-  The fork additionally supports the stock Quit texture (not a stock row) via
-  `VISE_PAUSE_ICON_QUIT_TEXTURE`; it changes only the Settings icon leaves in a cloned row.
+  Upstream also supports stock Quit at index 6; no fork icon extension is required.
   The texture set is `0xF12C8D5E71C5119B`; normal/focus hashes are at `+0x190` on the
   `0x619DBA0` image widget. Quit and Game were confirmed in-game with ViseTweaks.
 - **Focus.** Upstream focus tracking clears cloned highlights on focus loss and close, and
@@ -67,7 +63,7 @@ uses the legacy layout: order at offset 48 and legacy icon at offset 56. The
 current layout stores those fields after the 64-byte upstream descriptor at
 offsets 64 and 72. Only exact 56-byte order-only and 64-byte icon descriptors
 use legacy offsets. Legacy-only backends support ordering through the icon
-descriptor but do not advertise `pause_menu_order` or `pause_menu_quit_icon`.
+descriptor but do not advertise `pause_menu_order`.
 
 - `VISE_PAUSE_ICON_DEFAULT` (0) clones Settings, stock child 5.
 - `VISE_PAUSE_ICON_NONE` (1) returns `VISE_ERR_NOT_SUPPORTED`: hiding a pause
@@ -79,8 +75,7 @@ descriptor but do not advertise `pause_menu_order` or `pause_menu_quit_icon`.
   hashes found on that template.
 - `VISE_PAUSE_ICON_KEY` (3) returns `VISE_ERR_NOT_SUPPORTED` for every key:
   no pause texture field has been verified. Phone texture offsets do not apply.
-- Fork-only `VISE_PAUSE_ICON_QUIT_TEXTURE` (8) selects the same verified stock Quit texture.
-  Legacy icon descriptors clone Settings and change only icon leaves, preserving native row actions.
+Legacy icon descriptors are accepted only as a compatibility shim and map to upstream stock icons.
 
 Use a host with ABI minor 9 or later for icon selection. Older hosts accept
 the descriptor prefix and retain their default Settings icon. An older
@@ -93,30 +88,22 @@ Clones receive distinct source `Name` strings in owned storage so the
 title does not share Settings focus/bindings between them; widget lookup uses the row ID.
 All of this remains internal: the public ABI is still 1.10 with the existing icon tail.
 
-Accept on an attached, focused explicitly ordered native row is consumed even when its
-callback returns zero; the copied stock Settings action must never run for that row.
-Default-priority native rows use upstream pass-through for a zero callback return;
+Accept on an attached, focused native row follows upstream pass-through for a zero callback return;
 an unavailable callback is still consumed.
 Other unhandled custom-page commands retain their existing pass-through behavior.
 
 Focus transitions clear the cloned row's verified highlight bit `0x2000` at
 widget `+0x148`, under the fault guard and a row-vtable check. Stock-row focus
-also clears the custom focus index. Default-priority native and Luau Accept routing
+also clears the custom focus index. Native and Luau Accept routing
 require a visible PauseMenu and a router captured while its original dispatch delivers
-focus to an attached custom row. Explicitly ordered native rows may dispatch Accept
-when their focused widget is known and router capture is unavailable; a known foreign
-router still follows the original path. An Accept never establishes router ownership.
+focus to an attached custom row. An Accept never establishes router ownership.
 Custom-page commands require the captured router. The router's three binding-list
 counts must also match its settled stamp, taken when the router's dispatch that
 delivered focus returns. While it moves focus its second binding list is empty
 (`(2,0,1)` at FocusGained, `(2,2,1)` before and after); a nested dispatch of the
 same router leaves the stamp to the outer dispatch.
 Returning from a custom page restores the index but requires fresh focus to arm Accept.
-Ordered rows retain widget associations across visibility changes until the next
-pause-list attachment. Rebuilding discards all previous associations, even when
-the new list contains fewer rows. A closed-menu tick alone does not clear ordered
-focus; focus loss on the ordered widget or stock Settings while hidden clears it.
-Closing Pause clears default-priority focus, router ownership and cached default-priority
+Closing Pause clears focus, router ownership and cached
 widget pointers, including on the game-thread tick.
 The visibility check reads the HUD screen manager through the pointer at
 `0x0999ABD8` (the slot holds the manager's address; it is not the manager), finds
@@ -133,7 +120,17 @@ visibility offsets before the component's `+0x18` adjustment. It also stamped bi
 counts while focus dispatch temporarily emptied a list. Those failures rejected custom
 rows and let their cloned Settings bindings run (#357). The corrected visibility and
 settled router stamp retain the ownership checks; the fork additionally preserves
-its ABI 1.11 extensions and explicitly ordered focus fallback.
+its ABI 1.11 ordering extension; focus and selection follow upstream.
+
+### Fork maintenance
+
+- Before every upstream sync, check the stock SDK, GameUI, and release notes for equivalents
+  of fork features. Prefer stock behavior and APIs; remove fork code once upstream covers it.
+- Keep this fork only for ordering and the optional guarded pause-save bridge while upstream
+  has no equivalent. Icons (including Quit), focus routing, and selection pass-through are stock.
+- Rebuild ViseTweaks against both stock VISE and this fork; verify stock icons, registration
+  order without the ordering capability, and the controller-B save fallback. When an upstream
+  equivalent lands, update dependent mods and this note in the same sync.
 
 ### Guarded pause-menu save bridge
 

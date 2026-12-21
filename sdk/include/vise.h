@@ -290,8 +290,7 @@ typedef struct vise_pause_command_v1 {
 /* Invoked when the player selects (Accept / A) this custom pause menu entry.
  * Return non-zero if the plugin handled the selection. The joined fork always
  * consumes explicitly ordered native entries, including a zero return; default
- * entries pass a zero return through to the game. The optional
- * "pause_menu_select_passthrough" capability explicitly advertises this behavior. */
+ * entries pass a zero return through to the game, matching upstream VISE. */
 typedef int32_t (VISE_CALL *vise_pause_select_fn)(
     void *user,
     vise_handle_t entry);
@@ -313,8 +312,7 @@ typedef enum vise_pause_icon_kind {
     VISE_PAUSE_ICON_DEFAULT = 0, /* Clone Settings (stock child 5). */
     VISE_PAUSE_ICON_NONE = 1,    /* NOT_SUPPORTED: no verified hide operation. */
     VISE_PAUSE_ICON_STOCK = 2,   /* Clone stock child icon_index (0..5), or 6 for stock Quit icon. */
-    VISE_PAUSE_ICON_KEY = 3,     /* NOT_SUPPORTED: reserved texture key. */
-    VISE_PAUSE_ICON_QUIT_TEXTURE = 8 /* Fork extension: stock Quit texture, not a stock row. */
+    VISE_PAUSE_ICON_KEY = 3      /* NOT_SUPPORTED: reserved texture key. */
 } vise_pause_icon_kind_t;
 
 typedef struct vise_pause_entry_desc_v1 {
@@ -330,8 +328,8 @@ typedef struct vise_pause_entry_desc_v1 {
     uint64_t icon_key;                /* Reserved; KEY is not supported */
 } vise_pause_entry_desc_v1;
 
-/* Fork extensions. ABI 1.11 ordering is optional via "pause_menu_order".
- * The legacy icon flag is retained for already-released fork plugins. */
+/* Fork extension: optional native row ordering via "pause_menu_order".
+ * The legacy icon flag is accepted only as a shim to upstream stock icons. */
 enum { VISE_PAUSE_ENTRY_ORDERED = 1u, VISE_PAUSE_ENTRY_ICON = 2u };
 #define VISE_PAUSE_ENTRY_LEGACY_ORDER_OFFSET 48u
 #define VISE_PAUSE_ENTRY_LEGACY_ICON_OFFSET 56u

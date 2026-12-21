@@ -7148,6 +7148,7 @@ type ViseBuiltinNativeName =
     | "VISE::_LX_BANK"
     | "VISE::_BANK_CREDIT"
     | "VISE::_BANK_ROOM"
+    | "VISE::_BANK_DEBIT"
     | "VISE::_FLOW_RUN"
     | "VISE::_FLOW_STATUS"
     | "VISE::_FLOW_IS_RUNNING"
@@ -8006,6 +8007,10 @@ type ViseGameUiApi = {
     mission_flag: () -> (boolean?, string?),
     save_get: (name: string) -> (number | boolean, string?, string?),
     save_set: (name: string, generation: number, payload: string) -> (boolean, string?),
+    -- Drops the loaded playthrough's blobs and advances the generation. Does not write a save.
+    -- Returns the generation now current, or false and why. Emits vise.save.new_game
+    -- with { generation = number } when it takes effect.
+    save_reset: () -> (number | boolean, string?),
     -- The UI kit's atlas of the game's own font and button icons, built once a session from the
     -- game's files: nil, "building" while it runs; nil, reason when it can't be built (docs/ui/pictures.md).
     game_atlas: () -> (ViseGameUiAtlas?, string?),
@@ -8242,12 +8247,24 @@ type ViseAnimPoseOptions = {
     ttl: number?,
 }
 
+type ViseAnimPoseHandle = {
+    lo: number,
+    hi: number,
+}
+
 type ViseAnimPoseApi = {
-    -- Bone is a lowercase JOAAT32 name ("skel_r_upperarm") or a u32 hash.
-    -- Ped is a non-zero number or a hex string. Options need rot, pos, or scale.
+    -- Ped accepts a 16-byte binary handle (the string from native "->h": little-endian
+    -- lo then hi), a { lo, hi } table, a 32-hex-digit string of lo then hi (optional
+    -- "0x" prefix), or a non-zero number / "0x..." string holding a raw CPed*.
+    -- Bone is a skeleton index, or a bone name such as "skel_head". A name that is
+    -- not on that ped returns false, "bone_not_found". An index at or past the
+    -- skeleton's bone count returns false, "bone_out_of_range". When the bone count
+    -- is unknown, a numeric index is accepted and resolved later by the pose hook.
+    -- Options need rot, pos, or scale.
     -- False plus "anim pose service unavailable" when the host has not bound vise.anim_pose.v1.
-    set: (ped: number | string, bone: number | string, opts: ViseAnimPoseOptions?) -> (boolean, string?),
-    clear: (ped: number | string) -> (boolean, string?),
+    set: (ped: number | string | ViseAnimPoseHandle, bone: number | string, opts: ViseAnimPoseOptions?) -> (boolean, string?),
+    -- No bone clears every override on the ped. A bone clears that one bone.
+    clear: (ped: number | string | ViseAnimPoseHandle, bone: (number | string)?) -> (boolean, string?),
     -- Drops every override this script published.
     clear_all: () -> (boolean, string?),
     is_available: () -> boolean,

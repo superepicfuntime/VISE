@@ -846,18 +846,15 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
         pause_backend_.add_row_ex || pause_backend_.add_row) {
         const bool legacy_only = pause_backend_.add_row_legacy && !pause_backend_.add_row_ordered &&
                                  !pause_backend_.add_row_ex && !pause_backend_.add_row;
-        if (legacy_only && !legacy_icon)
+        if (legacy_only && !legacy_icon &&
+            !(icon_kind == VISE_PAUSE_ICON_STOCK && icon_index == 6u))
             return VISE_ERR_NOT_SUPPORTED;
         const bool legacy_needed = pause_backend_.add_row_legacy &&
             (legacy_icon != 0u ||
              (!pause_backend_.add_row_ordered &&
-              (order != 0 || icon_kind == VISE_PAUSE_ICON_QUIT_TEXTURE ||
-               (icon_kind == VISE_PAUSE_ICON_STOCK && icon_index != 5u &&
+              (order != 0 || (icon_kind == VISE_PAUSE_ICON_STOCK && icon_index != 5u &&
                 !pause_backend_.add_row_ex))));
         if (order != 0 && !pause_backend_.add_row_ordered && !pause_backend_.add_row_legacy)
-            return VISE_ERR_NOT_SUPPORTED;
-        if (!pause_backend_.add_row_ordered && !legacy_needed &&
-            icon_kind == VISE_PAUSE_ICON_QUIT_TEXTURE)
             return VISE_ERR_NOT_SUPPORTED;
         if (!pause_backend_.add_row_ordered && !pause_backend_.add_row_ex &&
             !legacy_needed &&
@@ -871,10 +868,9 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
             if (icon_kind == VISE_PAUSE_ICON_DEFAULT)
                 mapped_icon = VISE_PAUSE_ICON_SETTINGS;
             else if (icon_kind == VISE_PAUSE_ICON_STOCK)
-                mapped_icon = icon_index == 5u ? VISE_PAUSE_ICON_SETTINGS :
+                mapped_icon = icon_index == 6u ? VISE_PAUSE_ICON_QUIT :
+                              icon_index == 5u ? VISE_PAUSE_ICON_SETTINGS :
                               VISE_PAUSE_ICON_MAP + icon_index;
-            else if (icon_kind == VISE_PAUSE_ICON_QUIT_TEXTURE)
-                mapped_icon = VISE_PAUSE_ICON_QUIT;
         }
         const vise_status_t status = legacy_needed
             ? pause_backend_.add_row_legacy(pause_backend_.user, label, order, mapped_icon, &row_id)
@@ -2218,18 +2214,14 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
     const bool active = plugin.state_ == State::starting || plugin.state_ == State::running;
     const std::string_view capability =
         name.data ? std::string_view(name.data, name.len) : std::string_view{};
-    bool pause_menu = false, pause_order = false, pause_icon = false, pause_quit = false;
+    bool pause_menu = false, pause_order = false;
     {
         std::scoped_lock lock(plugin.core_.pause_mutex_);
         const auto& backend = plugin.core_.pause_backend_;
         const bool synthetic = !backend.add_row && !backend.add_row_ex &&
                                !backend.add_row_ordered && !backend.add_row_legacy;
-        const bool legacy_only = backend.add_row_legacy && !backend.add_row_ordered &&
-                                 !backend.add_row_ex && !backend.add_row;
         pause_menu = plugin.core_.pause_menu_enabled_;
-        pause_icon = pause_menu && (synthetic || backend.add_row_ordered || backend.add_row_legacy);
-        pause_order = pause_icon && !legacy_only;
-        pause_quit = pause_order;
+        pause_order = pause_menu && (synthetic || backend.add_row_ordered);
     }
 #if defined(_WIN32) || defined(__linux__)
     constexpr bool fibers_supported = true;
@@ -2245,10 +2237,7 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
                       (plugin.core_.has_target_image() && capability == "target_image") ||
                       (pause_menu && capability == "pause_menu") ||
-                      (pause_menu && capability == "pause_menu_select_passthrough") ||
                       (pause_order && capability == "pause_menu_order") ||
-                      (pause_icon && capability == "pause_menu_icon") ||
-                      (pause_quit && capability == "pause_menu_quit_icon") ||
                       (plugin.core_.hooks_enabled() && capability == "hooks") ||
                       (plugin.core_.log_history() != nullptr && capability == "log_read"));
     return VISE_OK;
@@ -2652,15 +2641,15 @@ vise_status_t VISE_CALL Core::Plugin::register_pause_entry(
             icon_kind = VISE_PAUSE_ICON_STOCK;
             icon_index = legacy - VISE_PAUSE_ICON_MAP;
         } else if (legacy == VISE_PAUSE_ICON_QUIT) {
-            icon_kind = VISE_PAUSE_ICON_QUIT_TEXTURE;
+            icon_kind = VISE_PAUSE_ICON_STOCK;
+            icon_index = 6u;
         }
     } else if (desc->size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE) {
         icon_kind = desc->icon_kind;
         icon_index = icon_kind == VISE_PAUSE_ICON_STOCK ? desc->icon_index : 5u;
         icon_key = desc->icon_key;
-        if ((icon_kind > VISE_PAUSE_ICON_KEY && icon_kind != VISE_PAUSE_ICON_QUIT_TEXTURE) ||
-            (icon_kind == VISE_PAUSE_ICON_STOCK && icon_index > 6u) ||
-            (icon_kind == VISE_PAUSE_ICON_QUIT_TEXTURE && icon_key != 0u))
+        if (icon_kind > VISE_PAUSE_ICON_KEY ||
+            (icon_kind == VISE_PAUSE_ICON_STOCK && icon_index > 6u))
             return VISE_ERR_INVALID_ARG;
         if (icon_kind == VISE_PAUSE_ICON_NONE || icon_kind == VISE_PAUSE_ICON_KEY)
             return VISE_ERR_NOT_SUPPORTED;

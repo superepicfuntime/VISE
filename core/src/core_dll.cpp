@@ -122,6 +122,8 @@ static_assert(sizeof(vise_core_status_info_t) == 40u);
 static_assert(vise::core::NativeCallContext::max_native_args == VISE_NATIVE_MAX_ARGS);
 static_assert(VISE_NATIVE_MAX_ARGS == 32u);
 
+void (*g_vise_note_game_input_fallback)() noexcept = nullptr;
+
 namespace {
 
 HMODULE g_core_module = nullptr;
@@ -1048,21 +1050,20 @@ static_assert(vise::core::phone_call_ringing == VISE_GAMEUI_PHONE_CALL_RINGING);
 static_assert(vise::core::phone_call_active == VISE_GAMEUI_PHONE_CALL_CONNECTED);
 static_assert(vise::core::phone_call_ended == VISE_GAMEUI_PHONE_CALL_ENDED);
 
-uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, uint32_t style)
+uint32_t phone_comms_post_hint(void* user, const char* title, const char* body, uint32_t /*style*/)
 {
     auto* const live = static_cast<PhoneCommsLive*>(user);
-    if (!live || !live->hint || !title || !body)
+    if (!live || !live->ui || !live->ui->notice_show || !body)
         return 0u;
-    vise::core::NativeCallContext ctx;
-    if (!ctx.push_ptr(title) || !ctx.push_ptr(body) || !ctx.push_f32(6.0f) || !ctx.push_u64(style) ||
-        !ctx.push_u64(0u) || !ctx.push_u64(0u) || !ctx.push_u64(0u))
+    const char* safe_title = title ? title : "";
+    if (safe_title[0] == '\0' && body[0] == '\0')
         return 0u;
-    if (vise::core::hud_hint_native(live->hint, ctx) != VISE_OK)
+    uint32_t id = 0u;
+    const vise_status_t status = live->ui->notice_show(
+        live->ui->ctx, VISE_GAMEUI_NOTICE_CARD, safe_title, body, 0u, 4.0f, nullptr, 0u, &id);
+    if (status != VISE_OK || id == 0u)
         return 0u;
-    const uint64_t id = ctx.return_u64();
-    if (id == 0u || id > 0xffffffffull)
-        return 0u;
-    return static_cast<uint32_t>(id);
+    return id;
 }
 
 bool phone_comms_set_label(void* user, uint32_t hash, const char* text)
@@ -1141,7 +1142,17 @@ bool phone_comms_messenger_upsert(void* user, uint32_t contact, const char* body
     auto* const live = static_cast<PhoneCommsLive*>(user);
     if (!live || !live->game_ui || contact == 0u || !body)
         return false;
-    return vise::core::game_ui_phone_messenger_upsert(*live->game_ui, contact, nullptr, body, unread, 0u) ==
+    return vise::core::game_ui_phone_messenger_upsert(*live->game_ui, contact, nullptr, body, unread, 0u,
+                                                      !unread) == VISE_OK;
+}
+
+bool phone_comms_messenger_set_replies(void* user, uint32_t contact, const char* const* replies,
+                                       uint32_t count)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->game_ui || contact == 0u)
+        return false;
+    return vise::core::game_ui_phone_messenger_set_replies(*live->game_ui, contact, replies, count) ==
            VISE_OK;
 }
 
@@ -1159,6 +1170,14 @@ bool phone_comms_messenger_poll_open(void* user, uint32_t contact)
     if (!live || !live->game_ui || contact == 0u)
         return false;
     return vise::core::game_ui_phone_messenger_poll_open(*live->game_ui, contact);
+}
+
+int32_t phone_comms_messenger_poll_reply(void* user, uint32_t contact)
+{
+    auto* const live = static_cast<PhoneCommsLive*>(user);
+    if (!live || !live->game_ui || contact == 0u)
+        return -1;
+    return vise::core::game_ui_phone_messenger_poll_reply(*live->game_ui, contact);
 }
 
 // VISE::_SHOW_HINT turns itself off after a fault; this says where.
@@ -2694,37 +2713,7 @@ void pose_fk_apply_thunk(void* raw)
     // group+0x6C is a u16 bone count. A cutscene, streamed, or non-human
     // skeleton that does not match this layout must miss. Channel indices
     // must not invent a write window of their own.
-    constexpr std::size_t kGroupCountOffset = 0x14u;
-    constexpr std::size_t kGroupArrayOffset = 0x18u;
-    constexpr std::size_t kGroupBoneCountOffset = 0x6Cu;
-    constexpr uint32_t kMaxGroups = 64u;
-    constexpr std::size_t kMaxBones = 4096u;
-    const auto state_bytes = reinterpret_cast<uintptr_t>(ctx.state);
-    if (!is_readable_addr(state_bytes + kGroupCountOffset, sizeof(uint32_t)))
-        return;
-    uint32_t group_count = 0u;
-    std::memcpy(&group_count, reinterpret_cast<const uint8_t*>(ctx.state) + kGroupCountOffset,
-                sizeof(group_count));
-    if (group_count == 0u || group_count > kMaxGroups)
-        return;
-    const std::size_t group_bytes = static_cast<std::size_t>(group_count) * sizeof(uintptr_t);
-    if (!is_readable_addr(state_bytes + kGroupArrayOffset, group_bytes))
-        return;
-
-    std::size_t bone_count = 0u;
-    const auto* group_ptrs = reinterpret_cast<const uintptr_t*>(
-        reinterpret_cast<const uint8_t*>(ctx.state) + kGroupArrayOffset);
-    for (uint32_t g = 0u; g < group_count; ++g) {
-        const uintptr_t group = group_ptrs[g];
-        if (!is_readable_addr(group, kGroupBoneCountOffset + sizeof(uint16_t)))
-            return;
-        uint16_t count = 0u;
-        std::memcpy(&count, reinterpret_cast<const uint8_t*>(group) + kGroupBoneCountOffset,
-                    sizeof(count));
-        if (count > kMaxBones || bone_count > kMaxBones - count)
-            return;
-        bone_count += count;
-    }
+    const uint32_t bone_count = vise::pose_skeleton_bone_count(ctx.state, &is_readable_addr);
     if (bone_count == 0u)
         return;
     const std::size_t record_bytes = bone_count * sizeof(vise::ChannelRecord);
@@ -2776,32 +2765,42 @@ struct AnimPoseBridge {
     struct PedResolveCtx {
         PedFromHandleFn ped_from_handle = nullptr;
         PedSkeletonOfFn ped_skeleton_of = nullptr;
-        uint64_t ped_id = 0u;
+        uint64_t ped_lo = 0u;
+        uint64_t ped_hi = 0u;
         uint64_t out_state = 0u;
+        uint32_t out_bone_count = 0u;
     };
 
     static void resolve_pose_state_thunk(void* raw)
     {
         auto& ctx = *static_cast<PedResolveCtx*>(raw);
-        void* ped_ptr = nullptr;
-        if (ctx.ped_from_handle) {
-            const uint64_t handle[2] = {ctx.ped_id, 0u};
-            ped_ptr = ctx.ped_from_handle(handle);
-        }
-        if (!ped_ptr && ctx.ped_id >= 0x100000000ULL &&
-            is_readable_addr(static_cast<uintptr_t>(ctx.ped_id), 0x100u)) {
-            ped_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(ctx.ped_id));
-        }
-        if (!ped_ptr || !ctx.ped_skeleton_of)
-            return;
-        void* const state = ctx.ped_skeleton_of(ped_ptr);
-        if (state && is_readable_addr(reinterpret_cast<uintptr_t>(state), 0x200u))
-            ctx.out_state = reinterpret_cast<uint64_t>(state);
+        vise::PoseResolveFns fns;
+        fns.ped_from_handle = ctx.ped_from_handle;
+        fns.ped_skeleton_of = ctx.ped_skeleton_of;
+        fns.readable = &is_readable_addr;
+        const vise::PoseResolveResult resolved = vise::resolve_pose_ped(ctx.ped_lo, ctx.ped_hi, fns);
+        if (resolved.state != nullptr)
+            ctx.out_state = reinterpret_cast<uint64_t>(resolved.state);
+        ctx.out_bone_count = resolved.bone_count;
+    }
+
+    static PedResolveCtx resolve_handle_locked(const AnimPoseBridge& self, uint64_t ped_lo, uint64_t ped_hi)
+    {
+        PedResolveCtx rctx;
+        rctx.ped_from_handle = self.ped_from_handle;
+        rctx.ped_skeleton_of = self.ped_skeleton_of;
+        rctx.ped_lo = ped_lo;
+        rctx.ped_hi = ped_hi;
+        const auto fault = vise::core::invoke_guarded(&resolve_pose_state_thunk, &rctx);
+        if (fault.faulted)
+            rctx.out_state = 0u;
+        return rctx;
     }
 
     struct OwnerPedEntry {
         uint64_t owner = 0u;
-        uint64_t ped_key = 0u;
+        uint64_t ped_lo = 0u;
+        uint64_t ped_hi = 0u;
         uint64_t state_addr = 0u;
         float weight = 1.0f;
         vise::PoseBlend blend = vise::PoseBlend::replace;
@@ -2815,17 +2814,22 @@ struct AnimPoseBridge {
     AnimPoseHookState* hook_state = nullptr;
     std::mutex mutex{};
     std::vector<OwnerPedEntry> entries{};
-    vise_anim_pose_api_v1 api_table{};
+    vise::AnimPoseApiExt api_table{};
 
     AnimPoseBridge() noexcept
     {
-        api_table.size = static_cast<uint32_t>(sizeof(vise_anim_pose_api_v1));
-        api_table.reserved = 0u;
-        api_table.ctx = this;
-        api_table.set_override = &AnimPoseBridge::c_set_override;
-        api_table.clear_ped = &AnimPoseBridge::c_clear_ped;
-        api_table.clear_owner = &AnimPoseBridge::c_clear_owner;
-        api_table.is_hook_active = &AnimPoseBridge::c_is_hook_active;
+        api_table.base.size = static_cast<uint32_t>(sizeof(api_table));
+        api_table.base.reserved = 0u;
+        api_table.base.ctx = this;
+        api_table.base.set_override = &AnimPoseBridge::c_set_override;
+        api_table.base.clear_ped = &AnimPoseBridge::c_clear_ped;
+        api_table.base.clear_owner = &AnimPoseBridge::c_clear_owner;
+        api_table.base.is_hook_active = &AnimPoseBridge::c_is_hook_active;
+        api_table.set_override_handle = &AnimPoseBridge::c_set_override_handle;
+        api_table.clear_ped_handle = &AnimPoseBridge::c_clear_ped_handle;
+        api_table.clear_bone_handle = &AnimPoseBridge::c_clear_bone_handle;
+        api_table.bone_count = &AnimPoseBridge::c_bone_count;
+        api_table.resolve_bone_name = &AnimPoseBridge::c_resolve_bone_name;
     }
 
     void locate(uint64_t image_base, uint32_t image_size) noexcept
@@ -2885,10 +2889,18 @@ struct AnimPoseBridge {
         }
     }
 
-    static vise_status_t VISE_CALL c_set_override(void* ctx, uint64_t ped, uint64_t owner_tag,
-                                                  const vise_anim_pose_override_v1* ov) noexcept
+    static bool entry_matches(const OwnerPedEntry& entry, uint64_t ped_lo, uint64_t ped_hi,
+                              uint64_t state_addr) noexcept
     {
-        if (!ctx || !ov || ped == 0u || owner_tag == 0u)
+        if (entry.ped_lo == ped_lo && entry.ped_hi == ped_hi)
+            return true;
+        return state_addr != 0u && entry.state_addr == state_addr;
+    }
+
+    static vise_status_t set_override_impl(void* ctx, uint64_t ped_lo, uint64_t ped_hi, uint64_t owner_tag,
+                                           const vise_anim_pose_override_v1* ov) noexcept
+    {
+        if (!ctx || !ov || owner_tag == 0u || (ped_lo == 0u && ped_hi == 0u))
             return VISE_ERR_INVALID_ARG;
         constexpr uint32_t kKnownPoseFlags =
             VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION |
@@ -2916,9 +2928,10 @@ struct AnimPoseBridge {
         if (!self.ensure_installed_locked())
             return VISE_ERR_UNAVAILABLE;
 
-        PedResolveCtx rctx{self.ped_from_handle, self.ped_skeleton_of, ped, 0u};
-        const auto fault = vise::core::invoke_guarded(&resolve_pose_state_thunk, &rctx);
-        if (fault.faulted || rctx.out_state == 0u)
+        const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+        if (rctx.out_state == 0u)
+            return VISE_ERR_NOT_FOUND;
+        if (rctx.out_bone_count > 0u && ov->bone >= rctx.out_bone_count)
             return VISE_ERR_NOT_FOUND;
 
         vise::BoneOverride bone{};
@@ -2932,32 +2945,37 @@ struct AnimPoseBridge {
             bone.scale = {ov->scale_x, ov->scale_y, ov->scale_z};
 
         OwnerPedEntry* target_entry = nullptr;
-        for (auto& e : self.entries) {
-            if (e.owner == owner_tag && (e.ped_key == ped || e.state_addr == rctx.out_state)) {
-                e.ped_key = ped;
-                e.state_addr = rctx.out_state;
-                target_entry = &e;
+        for (auto& entry : self.entries) {
+            if (entry.owner == owner_tag && entry_matches(entry, ped_lo, ped_hi, rctx.out_state)) {
+                entry.ped_lo = ped_lo;
+                entry.ped_hi = ped_hi;
+                entry.state_addr = rctx.out_state;
+                target_entry = &entry;
                 break;
             }
         }
         if (!target_entry) {
-            self.entries.push_back(OwnerPedEntry{owner_tag, ped, rctx.out_state, ov->weight,
-                                                 (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u
-                                                     ? vise::PoseBlend::additive
-                                                     : vise::PoseBlend::replace,
-                                                 ov->ttl_ms, {}});
+            OwnerPedEntry created;
+            created.owner = owner_tag;
+            created.ped_lo = ped_lo;
+            created.ped_hi = ped_hi;
+            created.state_addr = rctx.out_state;
+            created.weight = ov->weight;
+            created.blend = (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u ? vise::PoseBlend::additive
+                                                                        : vise::PoseBlend::replace;
+            created.ttl_ms = ov->ttl_ms;
+            self.entries.push_back(std::move(created));
             target_entry = &self.entries.back();
         } else {
             target_entry->weight = ov->weight;
-            target_entry->blend = (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u
-                                      ? vise::PoseBlend::additive
-                                      : vise::PoseBlend::replace;
+            target_entry->blend = (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u ? vise::PoseBlend::additive
+                                                                              : vise::PoseBlend::replace;
             target_entry->ttl_ms = ov->ttl_ms;
         }
         bool updated = false;
-        for (auto& b : target_entry->bones) {
-            if (b.bone == bone.bone) {
-                b = bone;
+        for (auto& stored : target_entry->bones) {
+            if (stored.bone == bone.bone) {
+                stored = bone;
                 updated = true;
                 break;
             }
@@ -2981,21 +2999,32 @@ struct AnimPoseBridge {
         return VISE_OK;
     }
 
-    static vise_status_t VISE_CALL c_clear_ped(void* ctx, uint64_t ped) noexcept
+    static vise_status_t VISE_CALL c_set_override(void* ctx, uint64_t ped, uint64_t owner_tag,
+                                                  const vise_anim_pose_override_v1* ov) noexcept
     {
-        if (!ctx || ped == 0u)
+        return set_override_impl(ctx, ped, 0u, owner_tag, ov);
+    }
+
+    static vise_status_t VISE_CALL c_set_override_handle(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                                        uint64_t owner_tag,
+                                                        const vise_anim_pose_override_v1* ov) noexcept
+    {
+        return set_override_impl(ctx, ped_lo, ped_hi, owner_tag, ov);
+    }
+
+    static vise_status_t clear_ped_impl(void* ctx, uint64_t ped_lo, uint64_t ped_hi) noexcept
+    {
+        if (!ctx || (ped_lo == 0u && ped_hi == 0u))
             return VISE_ERR_INVALID_ARG;
         auto& self = *static_cast<AnimPoseBridge*>(ctx);
         std::lock_guard<std::mutex> lock(self.mutex);
         uint64_t state_addr = 0u;
         if (self.ready()) {
-            PedResolveCtx rctx{self.ped_from_handle, self.ped_skeleton_of, ped, 0u};
-            const auto fault = vise::core::invoke_guarded(&resolve_pose_state_thunk, &rctx);
-            if (!fault.faulted)
-                state_addr = rctx.out_state;
+            const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+            state_addr = rctx.out_state;
         }
         for (auto it = self.entries.begin(); it != self.entries.end();) {
-            if (it->ped_key == ped || (state_addr != 0u && it->state_addr == state_addr)) {
+            if (entry_matches(*it, ped_lo, ped_hi, state_addr)) {
                 if (self.hook_state)
                     (void)self.hook_state->manager.clear_ped(it->state_addr);
                 it = self.entries.erase(it);
@@ -3006,6 +3035,92 @@ struct AnimPoseBridge {
         if (self.hook_state && state_addr != 0u)
             (void)self.hook_state->manager.clear_ped(state_addr);
         self.sync_has_overrides_locked();
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_clear_ped(void* ctx, uint64_t ped) noexcept
+    {
+        return clear_ped_impl(ctx, ped, 0u);
+    }
+
+    static vise_status_t VISE_CALL c_clear_ped_handle(void* ctx, uint64_t ped_lo, uint64_t ped_hi) noexcept
+    {
+        return clear_ped_impl(ctx, ped_lo, ped_hi);
+    }
+
+    static vise_status_t VISE_CALL c_clear_bone_handle(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                                      uint32_t bone) noexcept
+    {
+        if (!ctx || (ped_lo == 0u && ped_hi == 0u))
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        uint64_t state_addr = 0u;
+        uint32_t bone_count = 0u;
+        if (self.ped_from_handle != nullptr || self.ped_skeleton_of != nullptr) {
+            const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+            state_addr = rctx.out_state;
+            bone_count = rctx.out_bone_count;
+        }
+        if (bone_count > 0u && bone >= bone_count)
+            return VISE_ERR_NOT_FOUND;
+        for (auto it = self.entries.begin(); it != self.entries.end();) {
+            if (!entry_matches(*it, ped_lo, ped_hi, state_addr)) {
+                ++it;
+                continue;
+            }
+            bool removed = false;
+            for (auto bone_it = it->bones.begin(); bone_it != it->bones.end();) {
+                if (bone_it->bone == bone) {
+                    bone_it = it->bones.erase(bone_it);
+                    removed = true;
+                } else {
+                    ++bone_it;
+                }
+            }
+            if (removed && self.hook_state)
+                (void)self.hook_state->manager.clear_bone(it->state_addr, bone);
+            if (it->bones.empty())
+                it = self.entries.erase(it);
+            else
+                ++it;
+        }
+        if (self.hook_state && state_addr != 0u)
+            (void)self.hook_state->manager.clear_bone(state_addr, bone);
+        self.sync_has_overrides_locked();
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_bone_count(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                                uint32_t* out_count) noexcept
+    {
+        if (!ctx || out_count == nullptr || (ped_lo == 0u && ped_hi == 0u))
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+        if (rctx.out_state == 0u)
+            return VISE_ERR_NOT_FOUND;
+        *out_count = rctx.out_bone_count;
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_resolve_bone_name(void* ctx, uint64_t ped_lo, uint64_t ped_hi,
+                                                      uint32_t name_hash, uint32_t* out_index) noexcept
+    {
+        if (!ctx || out_index == nullptr || (ped_lo == 0u && ped_hi == 0u))
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
+        if (rctx.out_state == 0u)
+            return VISE_ERR_NOT_FOUND;
+        const int index = vise::pose_bone_index_from_state(
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(rctx.out_state)), &is_readable_addr,
+            name_hash);
+        if (index < 0)
+            return VISE_ERR_NOT_FOUND;
+        *out_index = static_cast<uint32_t>(index);
         return VISE_OK;
     }
 
@@ -3039,7 +3154,7 @@ struct AnimPoseBridge {
         return 1;
     }
 
-    const vise_anim_pose_api_v1* api() const noexcept { return &api_table; }
+    const vise_anim_pose_api_v1* api() const noexcept { return &api_table.base; }
 
     ~AnimPoseBridge() noexcept
     {
@@ -3069,29 +3184,28 @@ struct ShopCatalogHookState {
 
 std::atomic<ShopCatalogHookState*> g_shop_catalog_hook{nullptr};
 
-// Handler ABI at 0x03E8C990 is struct(48B),u64,u8,u64,i32,i32 -> i32 and it
-// calls this impl. MSVC passes the 48-byte filter by pointer. The other five
-// slots are forwarded whole so the original keeps every bit the handler wrote.
+// Impl ABI at 0x03E9F360 verified directly from game_scarlett_master.exe 1.0.2.1:
+//   RCX = const void* filter48, RDX = const uint8_t* flags9, R8 = int32_t* out_size,
+//   R9D = int32_t arg3, [rsp+0x28] = int32_t arg4.
 using ShopCreateCollectionFn = int32_t (*)(const void* filter48,
-                                           uint64_t arg1,
-                                           uint64_t arg2,
-                                           uint64_t arg3,
-                                           uint64_t arg4,
-                                           uint64_t arg5);
+                                           const uint8_t* flags9,
+                                           int32_t* out_size,
+                                           int32_t arg3,
+                                           int32_t arg4);
 
-// Nine flag bytes (qword + trailing byte) pack into bits 0..8. Weights match
-// the fill helper at 0x03E9F480: +1, +2, +4, +8, +0x10, +0x20, +0x40, +0x80, +0x100.
-uint32_t shop_filter_mask_from_flags(uint64_t flags8, uint64_t flag9) noexcept
+// Nine flag bytes at flags9[0..8] pack into bits 0..8 matching 0x03E9F480:
+// +1, +2, +4, +8, +0x10, +0x20, +0x40, +0x80, +0x100.
+uint32_t shop_filter_mask_from_flags(const uint8_t* flags9) noexcept
 {
-    uint8_t bytes[8]{};
-    std::memcpy(bytes, &flags8, sizeof(bytes));
+    if (!flags9 || !is_readable_addr(reinterpret_cast<uintptr_t>(flags9), 9u))
+        return 0u;
+    uint8_t bytes[9]{};
+    std::memcpy(bytes, flags9, sizeof(bytes));
     uint32_t mask = 0u;
-    for (uint32_t i = 0u; i < 8u; ++i) {
+    for (uint32_t i = 0u; i < 9u; ++i) {
         if (bytes[i] != 0u)
             mask |= (1u << i);
     }
-    if (static_cast<uint8_t>(flag9) != 0u)
-        mask |= 0x100u;
     return mask;
 }
 
@@ -3112,6 +3226,7 @@ void* shop_pool_base(uint64_t image_base) noexcept
 
 struct ShopRestoreCtx {
     ShopCatalogHookState* state = nullptr;
+    bool released_only = false;
 };
 
 void shop_restore_thunk(void* raw)
@@ -3122,14 +3237,26 @@ void shop_restore_thunk(void* raw)
     void* const pool = shop_pool_base(ctx.state->image_base);
     if (!pool)
         return;
-    (void)ctx.state->manager->restore_pool(pool);
+    if (!ctx.released_only) {
+        (void)ctx.state->manager->restore_pool(pool);
+        return;
+    }
+    auto* const base = static_cast<uint8_t*>(pool);
+    for (std::size_t i = 0u; i < vise::core::kItemDbCollectionSlotCount; ++i) {
+        uint8_t* const slot_base = base + i * vise::core::kItemDbCollectionSlotStride;
+        int32_t slot_id = 0;
+        std::memcpy(&slot_id, slot_base + vise::core::kItemDbCollectionSlotIdOffset,
+                    sizeof(slot_id));
+        if (slot_id == -1)
+            (void)ctx.state->manager->restore_collection_slot(slot_base, i);
+    }
 }
 
 struct ShopCreatePostCtx {
     ShopCatalogHookState* state = nullptr;
     const void* filter48 = nullptr;
-    uint64_t flags8 = 0u;
-    uint64_t flag9 = 0u;
+    const uint8_t* flags9 = nullptr;
+    int32_t* out_size = nullptr;
     int32_t slot = -1;
 };
 
@@ -3175,14 +3302,19 @@ void shop_create_post_thunk(void* raw)
             sample_count = 0u;
     }
 
-    const uint32_t filter_mask = shop_filter_mask_from_flags(ctx.flags8, ctx.flag9);
+    const uint32_t filter_mask = shop_filter_mask_from_flags(ctx.flags9);
     ctx.state->manager->record_observed_collection(slot_index, filter_ptr, stock_count,
                                                    samples.data(), sample_count, filter_mask);
-    (void)ctx.state->manager->apply_to_collection_slot(slot_base, slot_index, filter_mask);
+    const auto applied =
+        ctx.state->manager->apply_to_collection_slot(slot_base, slot_index, filter_mask);
+    if (applied.applied && ctx.out_size != nullptr &&
+        is_readable_addr(reinterpret_cast<uintptr_t>(ctx.out_size), sizeof(int32_t))) {
+        *ctx.out_size = static_cast<int32_t>(applied.final_count);
+    }
 }
 
-int32_t shop_create_collection_detour(const void* filter48, uint64_t arg1, uint64_t arg2,
-                                      uint64_t arg3, uint64_t arg4, uint64_t arg5)
+int32_t shop_create_collection_detour(const void* filter48, const uint8_t* flags9,
+                                      int32_t* out_size, int32_t arg3, int32_t arg4)
 {
     auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
     if (!state)
@@ -3193,9 +3325,9 @@ int32_t shop_create_collection_detour(const void* filter48, uint64_t arg1, uint6
         return 0;
 
     if (!state->disabled.load(std::memory_order_acquire)) {
-        // The fill path may free [slot+0x00]. Put the game pointer back first
-        // so RAGE never frees a VISE buffer on slot reuse.
-        ShopRestoreCtx restore{state};
+        // Only restore released slots (slot+0x78 == -1) so active shop menus
+        // keep their injected buffers while RAGE never frees a VISE buffer on reuse.
+        ShopRestoreCtx restore{state, true};
         const auto fault = vise::core::invoke_guarded(&shop_restore_thunk, &restore);
         if (fault.faulted) {
             state->disabled.store(true, std::memory_order_release);
@@ -3205,10 +3337,10 @@ int32_t shop_create_collection_detour(const void* filter48, uint64_t arg1, uint6
         }
     }
 
-    const int32_t slot = original(filter48, arg1, arg2, arg3, arg4, arg5);
+    const int32_t slot = original(filter48, flags9, out_size, arg3, arg4);
     if (!state->disabled.load(std::memory_order_acquire) && slot >= 0 &&
         static_cast<std::size_t>(slot) < vise::core::kItemDbCollectionSlotCount) {
-        ShopCreatePostCtx post{state, filter48, arg1, arg2, slot};
+        ShopCreatePostCtx post{state, filter48, flags9, out_size, slot};
         const auto fault = vise::core::invoke_guarded(&shop_create_post_thunk, &post);
         if (fault.faulted) {
             state->disabled.store(true, std::memory_order_release);
@@ -3257,52 +3389,60 @@ void shop_item_blocked_detour(Gta6NativeCallCtx* ctx)
     }
 }
 
-struct ShopCostPostCtx {
-    ShopCatalogHookState* state = nullptr;
-    Gta6NativeCallCtx* call = nullptr;
+using ShopCostImplFn = uint8_t (*)(uint32_t, int32_t, uint8_t*, uint32_t, uint32_t, uint32_t);
+
+struct ShopCostPatchCtx {
+    uint8_t* out = nullptr;
+    uint32_t price = 0u;
 };
 
-// Handler 0x03E8DA70 is a Gta6NativeCallCtx (cmp dword [rcx+0x10], 0).
-// Both signatures agree args[0] is the item hash and the return cell is a bool.
-// The cash byte inside the out-buffer is not published, so this does not store.
-void shop_cost_post_thunk(void* raw)
+// Common 1.0.2.1 shop cost implementation (0x01906B90) populates a currency array
+// at *(out + 0x10): count (+0x08), stride (+0x10), currency hash (+0x28), amount (+0x2C).
+void shop_cost_patch_cash_thunk(void* raw)
 {
-    auto& ctx = *static_cast<ShopCostPostCtx*>(raw);
-    if (!ctx.state || !ctx.state->manager || !ctx.call)
+    auto& p = *static_cast<ShopCostPatchCtx*>(raw);
+    if (!p.out)
         return;
-    if (ctx.call->args == nullptr || ctx.call->arg_count < 1)
+    uint8_t* arr = nullptr;
+    std::memcpy(&arr, p.out + 0x10u, sizeof(arr));
+    if (!arr)
         return;
-    const auto hash = static_cast<uint32_t>(ctx.call->args[0]);
-    int32_t price = 0;
-    if (!ctx.state->manager->lookup_price_override(hash, price))
+    uint32_t count = 0u;
+    uint32_t stride = 0u;
+    uint32_t currency = 0u;
+    std::memcpy(&count, arr + 0x08u, sizeof(count));
+    std::memcpy(&stride, arr + 0x10u, sizeof(stride));
+    if (count != 1u || stride != 8u)
         return;
-    // price >= 0 is a real override, including 0. The cash byte inside the
-    // out-buffer is not published (kItemDbShopCostPriceOffset), so this
-    // leaves the game's shop-cost result untouched.
-    if (price < 0)
-        return;
+    std::memcpy(&currency, arr + 0x28u, sizeof(currency));
+    if (currency == vise::core::kShopCashCurrencyHash)
+        std::memcpy(arr + vise::core::kItemDbShopCostPriceOffset, &p.price, sizeof(p.price));
 }
 
-void shop_item_cost_detour(Gta6NativeCallCtx* ctx)
+uint8_t shop_item_cost_detour(uint32_t hash, int32_t index, uint8_t* out,
+                              uint32_t a, uint32_t b, uint32_t c)
 {
     auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
     if (!state)
-        return;
-    auto* const original = reinterpret_cast<Gta6NativeHandlerFn>(
+        return 0u;
+    auto* const original = reinterpret_cast<ShopCostImplFn>(
         state->cost_original.load(std::memory_order_acquire));
     if (!original)
-        return;
-    original(ctx);
-    if (state->disabled.load(std::memory_order_acquire))
-        return;
-    ShopCostPostCtx post{state, ctx};
-    const auto fault = vise::core::invoke_guarded(&shop_cost_post_thunk, &post);
-    if (fault.faulted) {
-        state->disabled.store(true, std::memory_order_release);
-        if (state->manager)
+        return 0u;
+    const uint8_t ok = original(hash, index, out, a, b, c);
+    if (ok == 0u || !out || state->disabled.load(std::memory_order_acquire) || !state->manager)
+        return ok;
+    int32_t price = -1;
+    if (state->manager->lookup_price_override(hash, price) && price >= 0) {
+        ShopCostPatchCtx patch{out, static_cast<uint32_t>(price)};
+        const auto fault = vise::core::invoke_guarded(&shop_cost_patch_cash_thunk, &patch);
+        if (fault.faulted) {
+            state->disabled.store(true, std::memory_order_release);
             state->manager->set_available(false);
-        log_runtime_fault("shop catalog price detour faulted; disabled: ", ctx, fault);
+            log_runtime_fault("shop catalog price detour faulted; disabled: ", out, fault);
+        }
     }
+    return ok;
 }
 
 struct ShopCatalogBridge {
@@ -3337,8 +3477,8 @@ struct ShopCatalogBridge {
                                           vise::core::kItemDbCreateCollectionImplPrologue);
         blocked_target = verified_prologue(vise::core::kItemDbIsItemBlockedHandlerRva,
                                            vise::core::kItemDbIsItemBlockedHandlerPrologue);
-        cost_target = verified_prologue(vise::core::kItemDbGetItemShopCostHandlerRva,
-                                        vise::core::kItemDbGetItemShopCostHandlerPrologue);
+        cost_target = verified_prologue(vise::core::kShopCostImplRva,
+                                        vise::core::kShopCostImplPrologue);
         manager.set_available(ready());
         log_runtime_message(ready() ? VISE_LOG_INFO : VISE_LOG_WARN,
                             ready() ? "shop catalog: 1.0.2.1 prologues verified"
@@ -3451,8 +3591,8 @@ private:
             std::string cost_error;
             if (!state->cost_hook.install(
                     cost_target, reinterpret_cast<void*>(&shop_item_cost_detour),
-                    std::span<const uint8_t>(vise::core::kItemDbGetItemShopCostHandlerPrologue.data(),
-                                             vise::core::kItemDbGetItemShopCostHandlerPrologue.size()),
+                    std::span<const uint8_t>(vise::core::kShopCostImplPrologue.data(),
+                                             vise::core::kShopCostImplPrologue.size()),
                     6u, std::nullopt, &cost_error, &state->cost_original)) {
                 log_runtime_message(VISE_LOG_WARN,
                                     std::string("shop catalog price hook install failed; "
@@ -3464,7 +3604,7 @@ private:
         const bool price_hook = state->cost_hook.installed();
         hook_state.store(state.release(), std::memory_order_release);
         log_runtime_info(price_hook
-                             ? "shop catalog hooks installed; price hook armed, cash store gated"
+                             ? "shop catalog hooks installed; price override hook armed (0x01906B90)"
                              : "shop catalog hooks installed; price hook not armed");
         return true;
     }
@@ -6129,6 +6269,8 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            " overlay_init_delay_ms=" + std::to_string(config.overlay_init_delay_ms) +
            " frame_gen_compat=" +
            std::string(vise::core::frame_gen_compat_mode_name(config.frame_gen_compat)) +
+           " game_input_fallback=" +
+           std::string(vise::core::game_input_fallback_mode_name(config.game_input_fallback)) +
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            (config.hide_cursor ? " hide_cursor=true" : "") +
@@ -6831,6 +6973,7 @@ public:
                 "problem in 'vise.ini' (" + config_result.error +
                     "); using: " + format_config_summary(config));
         }
+        vise::core::set_game_input_fallback_mode(config.game_input_fallback);
         min_log_level_.store(static_cast<int32_t>(config.min_log_level),
                              std::memory_order_relaxed);
 
@@ -8354,6 +8497,11 @@ private:
                                                             &bank_room_native, &cash_state,
                                                             bank_room_native_name) == VISE_OK)
                             log(VISE_LOG_INFO, std::string(bank_room_native_name) + " ready");
+                        if (cash_state.game.has_bank_debit() &&
+                            native_registry.register_native(bank_debit_native_hash,
+                                                            &bank_debit_native, &cash_state,
+                                                            bank_debit_native_name) == VISE_OK)
+                            log(VISE_LOG_INFO, std::string(bank_debit_native_name) + " ready");
                     } else {
                         log(VISE_LOG_WARN, "VISE::_BANK_CREDIT and VISE::_BANK_ROOM unavailable: bank transaction prologues differ from 1.0.2.1");
                     }
@@ -8896,7 +9044,7 @@ private:
             {
                 vise::core::PhoneCommsHooks phone_hooks{};
                 phone_hooks.user = &phone_live;
-                if (hud_hint_state.game.post)
+                if (phone_live.ui && phone_live.ui->notice_show)
                     phone_hooks.post_hint = &phone_comms_post_hint;
                 if (text_labels_state.game.find_entry) {
                     phone_hooks.set_label = &phone_comms_set_label;
@@ -8908,8 +9056,10 @@ private:
                     phone_hooks.call_update = &phone_comms_call_update;
                     phone_hooks.call_end = &phone_comms_call_end;
                     phone_hooks.messenger_upsert = &phone_comms_messenger_upsert;
+                    phone_hooks.messenger_set_replies = &phone_comms_messenger_set_replies;
                     phone_hooks.messenger_remove = &phone_comms_messenger_remove;
                     phone_hooks.messenger_poll_open = &phone_comms_messenger_poll_open;
+                    phone_hooks.messenger_poll_reply = &phone_comms_messenger_poll_reply;
                 }
                 vise::core::phone_comms_set_hooks(phone_comms_state, phone_hooks);
             }
@@ -9265,11 +9415,6 @@ private:
                                 *static_cast<vise::core::GameUiRuntime*>(user), label, order,
                                 icon_kind, icon_index, icon_key, out_id);
                         },
-                        [](void* user, std::string_view label, int32_t order, uint32_t icon,
-                           uint32_t* out_id) noexcept {
-                            return vise::core::game_ui_pause_plugin_row_add_legacy(
-                                *static_cast<vise::core::GameUiRuntime*>(user), label, order, icon, out_id);
-                        },
                     };
                     core_ref.set_pause_menu_backend(&backend);
                     vise::core::game_ui_set_pause_callbacks(
@@ -9449,7 +9594,7 @@ private:
                 std::mutex& wait_mutex;
                 std::condition_variable& wait_cv;
                 std::atomic_bool reload_requested{false};
-            } vicehook_services{core, game_ui_api, anim_pose_bridge.ready() ? &anim_pose_bridge.api_table : nullptr,
+            } vicehook_services{core, game_ui_api, anim_pose_bridge.ready() ? anim_pose_bridge.api() : nullptr,
                                 wait_mutex_, wait_cv_};
             wchar_t launcher_path[MAX_PATH]{};
             const DWORD launcher_length = GetModuleFileNameW(nullptr, launcher_path, MAX_PATH);
@@ -10543,6 +10688,23 @@ struct PauseSaveRuntime {
     }
 };
 
+void note_game_input_fallback_suppressed_impl() noexcept
+{
+    static std::atomic<std::uint8_t> once{0u};
+    if (once.exchange(1u, std::memory_order_acq_rel) != 0u)
+        return;
+    log_runtime_message(VISE_LOG_INFO, vise::core::game_input_fallback_native_input_notice());
+}
+
+struct GameInputFallbackNoteHook {
+    GameInputFallbackNoteHook() noexcept
+    {
+        g_vise_note_game_input_fallback = &note_game_input_fallback_suppressed_impl;
+    }
+};
+
+const GameInputFallbackNoteHook g_game_input_fallback_note_hook{};
+
 } // namespace
 
 extern "C" {
@@ -10611,6 +10773,17 @@ VISE_CORE_API void VISE_CALL vise_core_set_game_image(const void* image_base, ui
     std::scoped_lock lock(g_image_hint_mutex);
     g_image_hint_base = image_base;
     g_image_hint_size = image_size;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_game_input_fallback_mode(void)
+{
+    return static_cast<int>(vise::core::game_input_fallback_mode());
+}
+
+VISE_CORE_API void VISE_CALL vise_core_note_game_input_fallback_suppressed(void)
+{
+    if (g_vise_note_game_input_fallback != nullptr)
+        g_vise_note_game_input_fallback();
 }
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap(const wchar_t* root_dir)

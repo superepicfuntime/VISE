@@ -5,6 +5,7 @@
 #include "gfx_test_files.hpp"
 
 #include <vise/core_config.hpp>
+#include <vise/game_input_pad.hpp>
 #include <vise/game_ui_runtime.hpp>
 #include <vise/text_messages.hpp>
 #include <vise/jump_hook.hpp>
@@ -5064,7 +5065,7 @@ bool test_pause_order_names_and_quit_icon()
     CHECK(game_ui_pause_plugin_row_add_legacy(runtime, "Game", 0, VISE_PAUSE_ICON_GAME, &game) == VISE_OK);
     CHECK(game_ui_pause_plugin_row_add_ordered(runtime, "Settings", 0, VISE_PAUSE_ICON_DEFAULT,
                                                5u, 0u, &settings) == VISE_OK);
-    CHECK(runtime.pause_rows[0].ordered_focus && !runtime.pause_rows[1].ordered_focus);
+    CHECK(runtime.pause_rows[0].order == 100 && runtime.pause_rows[1].order == 0);
     const uint32_t game_label = runtime.pause_rows[1].label;
     const auto putptr = [](void* base, std::size_t offset, void* value) {
         std::memcpy(static_cast<uint8_t*>(base) + offset, &value, sizeof(value));
@@ -5098,7 +5099,7 @@ bool test_pause_order_names_and_quit_icon()
     putptr(source.data(), 0x28u, parent.data());
     game_ui_pause_parse_array(nullptr, source.data(), nullptr);
     CHECK(g_ps.pause_copies == 3 && g_ps.pause_inserts == 3);
-    CHECK(g_ps.pause_copy_sources[0] == elements[5].data());
+    CHECK(g_ps.pause_copy_sources[0] == elements[1].data());
     CHECK(g_ps.pause_copy_sources[1] == elements[5].data());
     CHECK(g_ps.pause_copy_sources[2] == elements[5].data());
     CHECK(std::strcmp(g_ps.pause_copy_names[0].data(), stock_names[5]) != 0);
@@ -5126,7 +5127,7 @@ bool test_pause_order_names_and_quit_icon()
         putptr(rows[i].data(), 0x170u, children[i].data());
         children[i][0] = labels[i].data();
         putptr(labels[i].data(), 0u, vtable(0x61A2C90u));
-        const auto source_index = i >= 6u ? 5u : i;
+        const auto source_index = i == 6u ? 1u : (i >= 6u ? 5u : i);
         put32(labels[i].data(), 0x198u, source_index == 5u ? 0x2226FB22u : 0x12340000u + static_cast<uint32_t>(source_index));
         for (std::size_t j = 0; j < 2; ++j) {
             children[i][j + 1u] = icons[i][j].data();
@@ -5201,7 +5202,7 @@ bool test_pause_empty_snapshot_ordered()
     return true;
 }
 
-bool test_pause_ordered_focus_fallback()
+bool test_pause_ordered_rows_use_stock_focus()
 {
     reset_fake();
     GameUiRuntime runtime{};
@@ -5232,48 +5233,30 @@ bool test_pause_ordered_focus_fallback()
     std::memcpy(lost.data(), &lost_vtable, sizeof(lost_vtable));
     g_ps.pause_visible = false;
     game_ui_pause_send(widget.data(), focus.data());
-    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    CHECK(runtime.pause_focused == -1 && !runtime.pause_focus_live);
     game_ui_game_thread_tick(runtime);
-    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    CHECK(runtime.pause_focused == -1 && !runtime.pause_focus_live);
     game_ui_pause_send(widget.data(), accept.data());
-    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    CHECK(runtime.pause_focused == -1 && !runtime.pause_focus_live);
     alignas(8) std::array<uint8_t, 0x38> router{};
-    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
-    CHECK(selected == 1);
-    g_ps.pause_visible = true;
-    runtime.pause_on_command = [](void* user, uint32_t, uint32_t, uint64_t, void*, void*) noexcept -> int32_t {
-        ++*static_cast<int*>(user);
-        return 1;
-    };
-    CHECK(game_ui_pause_plugin_set_page_active(runtime, id, true, false) == VISE_OK);
     CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
-    CHECK(selected == 1);
-    runtime.pause_router = router.data();
-    runtime.pause_router_counts = {};
+    CHECK(selected == 0);
+    g_ps.pause_visible = true;
+    runtime.pause_rows[0].widget = widget.data();
+    g_ps.focus_widget = widget.data();
+    g_ps.focus_message = focus.data();
+    CHECK(game_ui_pause_route(router.data(), nullptr) == 7);
+    CHECK(runtime.pause_router == router.data() && runtime.pause_focused == 0 && runtime.pause_focus_live);
     CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
-    CHECK(selected == 2);
-    CHECK(game_ui_pause_plugin_set_page_active(runtime, id, false, false) == VISE_OK);
-    selected = 1;
+    CHECK(selected == 1);
     alignas(8) std::array<uint8_t, 0x38> foreign{};
     CHECK(game_ui_pause_route(foreign.data(), accept.data()) == 7);
-    CHECK(selected == 1 && runtime.pause_focused == 0);
-    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
-    CHECK(selected == 2);
-    runtime.pause_router = nullptr;
+    CHECK(selected == 1);
     g_ps.pause_visible = false;
     game_ui_pause_send(widget.data(), lost.data());
-    CHECK(runtime.pause_focused == -1 && runtime.pause_rows[0].widget == widget.data());
-    game_ui_pause_send(widget.data(), focus.data());
-    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
-    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
-    CHECK(selected == 3);
-    alignas(8) std::array<uint8_t, 0x200> stock{};
-    std::memcpy(stock.data(), &vtable, sizeof(vtable));
-    runtime.pause_stock_settings_widget = stock.data();
-    game_ui_pause_send(stock.data(), lost.data());
-    CHECK(runtime.pause_focused == -1 && !runtime.pause_focus_live);
+    CHECK(runtime.pause_focused == -1 && !runtime.pause_rows[0].widget);
     CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
-    CHECK(selected == 3);
+    CHECK(selected == 1);
     set_fake_pause_trampolines(false);
     return true;
 }
@@ -7661,9 +7644,9 @@ bool test_radio()
                 sizeof(metadata));
     uint32_t key = 0u;
     std::memcpy(&key, static_cast<const uint8_t*>(metadata) + 8u, sizeof(key));
-    // The registry slot keeps the stock key (slot 20 -> 0x1014 in the fake
-    // table); the label is relabelled separately.
-    CHECK(key == 0x1014u);
+    // When the text hook is active, the replacement station uses its custom
+    // display hash so the wheel resolves the station's own name and icon.
+    CHECK(key == display);
 
     // A second station takes the next visible slot, not the same one.
     uint32_t second_id = 0u;
@@ -8816,6 +8799,180 @@ bool test_pause_plugin_callbacks()
     game_ui_set_pause_callbacks(runtime, nullptr, nullptr, nullptr, nullptr);
     CHECK(game_ui_pause_plugin_row_remove(runtime, plugin_row_id) == VISE_OK);
     CHECK(game_ui_pause_plugin_row_remove(runtime, plugin_row_id) == VISE_ERR_NOT_FOUND);
+    return true;
+}
+
+// Opening the pause list focuses a stock row before any custom row. A Game
+// submenu rebinds the same router, and a mouse click focuses a clone outside
+// that dispatch. Both have to reach on_select; a submenu Accept must not.
+bool test_pause_list_reentry_and_mouse()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.image_base = 0x140000000ull;
+    runtime.game.pause_is_open = [] { return g_ps.pause_visible; };
+    runtime.pause_symbols_ok = true;
+    game_ui_set_pause_ready(runtime, true);
+    (void)make_game_ui_api(runtime);
+    set_fake_pause_trampolines(true);
+    g_ps.pause_visible = true;
+    g_ps.rebind_on_focus = true;
+
+    uint32_t row_id = 0u;
+    CHECK(game_ui_pause_plugin_row_add(runtime, "Quit Game", &row_id) == VISE_OK);
+    struct Harness {
+        uint32_t row = 0u;
+        int selects = 0;
+    } harness{row_id, 0};
+    game_ui_set_pause_callbacks(
+        runtime,
+        [](void* user, uint32_t id) noexcept -> int32_t {
+            auto& h = *static_cast<Harness*>(user);
+            if (id != h.row)
+                return 0;
+            ++h.selects;
+            return 1;
+        },
+        nullptr, nullptr, &harness);
+
+    alignas(8) std::array<uint8_t, 0x200> custom{};
+    alignas(8) std::array<uint8_t, 0x200> stock{};
+    alignas(8) std::array<uint8_t, 0x200> submenu{};
+    alignas(8) std::array<uint8_t, 0x38> router{};
+    alignas(8) std::array<uint8_t, 0x38> phone{};
+    alignas(8) unsigned char list_node = 0u;
+    alignas(8) unsigned char sub_node = 0u;
+    void* row_vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(
+        runtime.image_base + 0x6310470u));
+    std::memcpy(custom.data(), &row_vtable, sizeof(row_vtable));
+    std::memcpy(stock.data(), &row_vtable, sizeof(row_vtable));
+    std::memcpy(submenu.data(), &row_vtable, sizeof(row_vtable));
+    void* const list = &list_node;
+    void* const sub = &sub_node;
+    std::memcpy(custom.data() + 0x70u, &list, sizeof(list));
+    std::memcpy(stock.data() + 0x70u, &list, sizeof(list));
+    std::memcpy(submenu.data() + 0x70u, &sub, sizeof(sub));
+    runtime.pause_rows[0].widget = custom.data();
+
+    const auto message = [&](uint32_t rva) {
+        void* vtable = reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + rva));
+        std::array<uint8_t, 16> buf{};
+        std::memcpy(buf.data(), &vtable, sizeof(vtable));
+        return buf;
+    };
+    auto focus = message(0x6317300u);
+    auto accept = message(0x6318160u);
+    auto navigate = message(0x63179F0u);
+    const auto put_counts = [&](uint32_t a, uint32_t b, uint32_t c) {
+        const uint32_t values[3] = {a, b, c};
+        std::memcpy(router.data() + 0x0Cu, &values[0], sizeof(uint32_t));
+        std::memcpy(router.data() + 0x1Cu, &values[1], sizeof(uint32_t));
+        std::memcpy(router.data() + 0x2Cu, &values[2], sizeof(uint32_t));
+    };
+    const std::array<uint32_t, 3> top{2u, 2u, 1u};
+    put_counts(2u, 2u, 1u);
+    const auto focus_inside = [&](void* widget, void* which) {
+        g_ps.focus_widget = widget;
+        g_ps.focus_message = focus.data();
+        (void)game_ui_pause_route(which, navigate.data());
+    };
+
+    // Highlighted clone, outside the dispatch, with no captured router.
+    // Accept must not adopt one (counts on the router are irrelevant).
+    const uint32_t highlighted = 0x2000u;
+    std::memcpy(custom.data() + 0x148u, &highlighted, sizeof(highlighted));
+    game_ui_pause_send(custom.data(), focus.data());
+    CHECK(runtime.pause_focused == 0);
+    CHECK(runtime.pause_router == nullptr);
+    CHECK(!runtime.pause_focus_live && runtime.pause_focus_arm < 0);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
+    CHECK(harness.selects == 0 && runtime.pause_router == nullptr);
+
+    // Open: Map/Game takes focus inside the pause router. Settled counts stick
+    // even though the second binding list is empty at FocusGained.
+    focus_inside(stock.data(), router.data());
+    CHECK(runtime.pause_router == router.data());
+    CHECK(runtime.pause_router_counts == top);
+    CHECK(!runtime.pause_router_stamp_pending);
+    CHECK(runtime.pause_focused < 0 && !runtime.pause_focus_live);
+
+    // A foreign router delivering focus to the clone does not take the list.
+    focus_inside(custom.data(), phone.data());
+    CHECK(runtime.pause_router == router.data());
+    CHECK(runtime.pause_router_counts == top);
+    CHECK(!runtime.pause_focus_live && runtime.pause_focus_arm < 0);
+    CHECK(game_ui_pause_route(phone.data(), accept.data()) == 7);
+    CHECK(harness.selects == 0 && runtime.pause_focused < 0);
+    CHECK(runtime.pause_router == router.data());
+
+    // Mouse click: FocusGained outside the dispatch, router already known.
+    game_ui_pause_send(custom.data(), focus.data());
+    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    CHECK(runtime.pause_focus_arm < 0);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
+    CHECK(harness.selects == 1);
+
+    // Settings page on the same address. Accept must not select. The row was
+    // not sent FocusLost, so returning to the top-level counts arms it again.
+    put_counts(10u, 2u, 1u);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
+    CHECK(harness.selects == 1 && runtime.pause_focused < 0 && !runtime.pause_focus_live);
+    CHECK(runtime.pause_focus_arm == 0);
+    CHECK(runtime.pause_router_counts == top);
+    put_counts(2u, 2u, 1u);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
+    CHECK(harness.selects == 2 && runtime.pause_focus_live && runtime.pause_focus_arm < 0);
+
+    // Game submenu: its row does not share the pause list's parent, and Accept
+    // there must not run the top-level row.
+    put_counts(6u, 1u, 2u);
+    focus_inside(submenu.data(), router.data());
+    CHECK(runtime.pause_router == router.data());
+    CHECK(runtime.pause_router_counts == top);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
+    CHECK(harness.selects == 2 && runtime.pause_focused < 0);
+    put_counts(10u, 2u, 1u);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
+    CHECK(harness.selects == 2);
+    CHECK(game_ui_pause_route(phone.data(), accept.data()) == 7);
+    CHECK(harness.selects == 2 && runtime.pause_router == router.data());
+
+    // Back out. The stock row regains focus and the settled counts are the
+    // top-level list again, then the custom row is selected.
+    put_counts(2u, 2u, 1u);
+    focus_inside(stock.data(), router.data());
+    CHECK(runtime.pause_router == router.data());
+    CHECK(runtime.pause_router_counts == top);
+    CHECK(!runtime.pause_router_stamp_pending);
+    CHECK(runtime.pause_focused < 0 && !runtime.pause_focus_live);
+    focus_inside(custom.data(), router.data());
+    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    CHECK(runtime.pause_router_counts == top);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
+    CHECK(harness.selects == 3);
+
+    // Back-out focus delivered outside the dispatch while the router still
+    // reads the submenu. Accept waits until the top-level counts return.
+    focus_inside(stock.data(), router.data());
+    put_counts(6u, 1u, 2u);
+    game_ui_pause_send(custom.data(), focus.data());
+    CHECK(runtime.pause_focused == 0 && !runtime.pause_focus_live);
+    CHECK(runtime.pause_focus_arm == 0);
+    CHECK(runtime.pause_router_counts == top);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
+    CHECK(harness.selects == 3 && runtime.pause_focus_arm == 0);
+    put_counts(2u, 2u, 1u);
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
+    CHECK(harness.selects == 4 && runtime.pause_focus_arm < 0);
+
+    g_ps.pause_visible = false;
+    CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
+    CHECK(harness.selects == 4 && !runtime.pause_open && !runtime.pause_router);
+    CHECK(runtime.pause_focused < 0 && runtime.pause_focus_arm < 0);
+
+    game_ui_set_pause_callbacks(runtime, nullptr, nullptr, nullptr, nullptr);
+    set_fake_pause_trampolines(false);
     return true;
 }
 
@@ -11206,8 +11363,41 @@ bool test_prompt_stack_snapshot()
 
 } // namespace
 
+namespace {
+
+bool game_input_probe_blocks() noexcept
+{
+    return true;
+}
+
+bool test_game_input_fallback_gate()
+{
+    using vise::core::GameInputFallbackMode;
+    using vise::core::GameInputPadState;
+    vise::core::set_game_input_native_input_probe_for_tests(nullptr);
+    vise::core::set_game_input_fallback_mode(GameInputFallbackMode::off);
+    GameInputPadState pad{};
+    CHECK(!vise::core::read_game_input_pad(0x1000u, pad));
+    CHECK(!pad.connected);
+
+    vise::core::set_game_input_fallback_mode(GameInputFallbackMode::automatic);
+    vise::core::set_game_input_native_input_probe_for_tests(&game_input_probe_blocks);
+    CHECK(!vise::core::read_game_input_pad(0x1000u, pad));
+
+    vise::core::set_game_input_fallback_mode(GameInputFallbackMode::on);
+    CHECK(!vise::core::read_game_input_pad(0x1000u, pad));
+
+    vise::core::set_game_input_fallback_mode(GameInputFallbackMode::automatic);
+    vise::core::set_game_input_native_input_probe_for_tests(nullptr);
+    return true;
+}
+
+} // namespace
+
 int main()
 {
+    if (!test_game_input_fallback_gate())
+        return 1;
     if (!test_tip_notice() || !test_card_notice() || !test_banner_and_big() ||
         !test_choice_and_stubs() || !test_raw_types() || !test_choice_answers() ||
         !test_notice_table_reuses_oldest() ||
@@ -11255,7 +11445,7 @@ int main()
         !test_pause_parser_detour() || !test_pause_parser_other_arrays() ||
         !test_pause_visibility_predicate() || !test_pause_luau_router_gate() ||
         !test_pause_stock_icons() || !test_pause_order_names_and_quit_icon() ||
-        !test_pause_empty_snapshot_ordered() || !test_pause_ordered_focus_fallback() ||
+        !test_pause_empty_snapshot_ordered() || !test_pause_ordered_rows_use_stock_focus() ||
         !test_pause_parser_grid_look_alike() ||
         !test_pause_visibility_predicate() || !test_pause_accept_with_screen_table() ||
         !test_pause_luau_router_gate() ||
@@ -11275,6 +11465,7 @@ int main()
         !test_phone_grid_fill_close_publishes_overlay_clear() ||
         !test_teardown_clears_active_runtime_and_null_image_base() ||
         !test_pause_plugin_callbacks() ||
+        !test_pause_list_reentry_and_mouse() ||
         !test_map_style_validation() ||
         !test_map_style_registry() || !test_map_style_search() || !test_map_style_record() ||
         !test_map_style_record_lifetime() || !test_map_style_set_test() ||

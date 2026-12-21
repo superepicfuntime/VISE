@@ -2421,9 +2421,6 @@ bool abi_15_pause_menu()
         CHECK(api.register_pause_entry(&desc, &handle) == VISE_OK);
         CHECK(api.unregister_pause_entry(handle) == VISE_OK);
         CHECK(!api.has_capability("pause_menu_order"));
-        CHECK(!api.has_capability("pause_menu_icon"));
-        CHECK(!api.has_capability("pause_menu_quit_icon"));
-        CHECK(api.has_capability("pause_menu_select_passthrough"));
         vise_pause_entry_ordered_desc_v1 unsupported{};
         unsupported.entry = desc;
         unsupported.entry.size = sizeof(unsupported);
@@ -2439,17 +2436,17 @@ bool abi_15_pause_menu()
         legacy_only.add_row_legacy = mock_pause_add_legacy;
         core.set_pause_menu_backend(&legacy_only);
         CHECK(!api.has_capability("pause_menu_order"));
-        CHECK(api.has_capability("pause_menu_icon"));
-        CHECK(!api.has_capability("pause_menu_quit_icon"));
         CHECK(api.register_pause_entry(&desc, &handle) == VISE_ERR_NOT_SUPPORTED);
         CHECK(!vise_handle_valid(handle));
         unsupported.order = -42;
         CHECK(api.register_pause_entry(&unsupported.entry, &handle) == VISE_ERR_NOT_SUPPORTED);
         CHECK(!vise_handle_valid(handle));
-        desc.icon_kind = VISE_PAUSE_ICON_QUIT_TEXTURE;
+        desc.icon_kind = VISE_PAUSE_ICON_STOCK;
+        desc.icon_index = 6u;
         desc.icon_key = 0u;
-        CHECK(api.register_pause_entry(&desc, &handle) == VISE_ERR_NOT_SUPPORTED);
-        CHECK(!vise_handle_valid(handle));
+        CHECK(api.register_pause_entry(&desc, &handle) == VISE_OK);
+        CHECK(state.legacy_icon == VISE_PAUSE_ICON_QUIT);
+        CHECK(api.unregister_pause_entry(handle) == VISE_OK);
         vise_pause_entry_icon_desc_v1 legacy_icon_desc{};
         legacy_icon_desc.ordered.entry = desc;
         legacy_icon_desc.ordered.entry.size = sizeof(legacy_icon_desc);
@@ -2473,12 +2470,8 @@ bool abi_15_pause_menu()
         CHECK(plugin.start(init_first) == VISE_OK);
         const vise::Host api(first_api);
         CHECK(!api.has_pause_menu());
-        CHECK(!api.has_capability("pause_menu_select_passthrough"));
         core.set_pause_menu_enabled(true);
-        CHECK(api.has_capability("pause_menu_select_passthrough"));
         CHECK(api.has_capability("pause_menu_order"));
-        CHECK(api.has_capability("pause_menu_icon"));
-        CHECK(api.has_capability("pause_menu_quit_icon"));
         vise_pause_entry_ordered_desc_v1 synthetic{};
         synthetic.entry.size = sizeof(synthetic);
         synthetic.entry.flags = VISE_PAUSE_ENTRY_ORDERED;
@@ -2489,7 +2482,6 @@ bool abi_15_pause_menu()
         CHECK(api.register_pause_entry(&synthetic.entry, &synthetic_handle) == VISE_OK);
         CHECK(api.unregister_pause_entry(synthetic_handle) == VISE_OK);
         core.set_pause_menu_enabled(false);
-        CHECK(!api.has_capability("pause_menu_select_passthrough"));
         PauseTestContext ctx{api};
         vise_handle_t h{};
         CHECK(api.register_pause_entry("Custom Radio", pause_test_select, pause_test_command,
@@ -2509,8 +2501,6 @@ bool abi_15_pause_menu()
         CHECK(plugin.start(init_first) == VISE_OK);
         const vise::Host api(first_api);
         CHECK(api.has_capability("pause_menu_order"));
-        CHECK(api.has_capability("pause_menu_icon"));
-        CHECK(api.has_capability("pause_menu_quit_icon"));
 
         vise_pause_entry_desc_v1 normal{};
         normal.size = sizeof(normal);
@@ -2542,7 +2532,7 @@ bool abi_15_pause_menu()
         std::memcpy(legacy.data() + VISE_PAUSE_ENTRY_LEGACY_ORDER_OFFSET, &old_order, sizeof(old_order));
         std::memcpy(legacy.data() + VISE_PAUSE_ENTRY_LEGACY_ICON_OFFSET, &old_icon, sizeof(old_icon));
         CHECK(api.register_pause_entry(old, &handle) == VISE_OK);
-        CHECK(state.last_order == -7 && state.icon_kind == VISE_PAUSE_ICON_QUIT_TEXTURE);
+        CHECK(state.last_order == -7 && state.icon_kind == VISE_PAUSE_ICON_STOCK && state.icon_index == 6u);
         CHECK(api.unregister_pause_entry(handle) == VISE_OK);
 
         vise_pause_entry_icon_desc_v1 icon{};
