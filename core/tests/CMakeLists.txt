@@ -54,9 +54,9 @@ target_link_libraries(vise_program_task_cache_tests PRIVATE vise::offline_core)
 target_compile_features(vise_program_task_cache_tests PRIVATE cxx_std_20)
 
 if(MSVC)
-    target_compile_options(vise_program_task_cache_tests PRIVATE /W4 /permissive- /utf-8)
+    target_compile_options(vise_program_task_cache_tests PRIVATE /W4 /permissive- /utf-8 /WX)
 else()
-    target_compile_options(vise_program_task_cache_tests PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(vise_program_task_cache_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
 add_test(NAME vise.core.program_task_cache COMMAND vise_program_task_cache_tests)
@@ -117,6 +117,17 @@ endif()
 add_test(NAME vise.core.bank_balance COMMAND vise_bank_balance_tests)
 set_tests_properties(vise.core.bank_balance PROPERTIES TIMEOUT 15)
 
+add_executable(vise_social_feed_tests social_feed_tests.cpp)
+target_link_libraries(vise_social_feed_tests PRIVATE vise::offline_core)
+target_compile_features(vise_social_feed_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_social_feed_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_social_feed_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.social_feed COMMAND vise_social_feed_tests)
+set_tests_properties(vise.core.social_feed PROPERTIES TIMEOUT 15)
+
 add_executable(vise_subtitle_tests subtitle_tests.cpp)
 target_link_libraries(vise_subtitle_tests PRIVATE vise::offline_core)
 target_compile_features(vise_subtitle_tests PRIVATE cxx_std_20)
@@ -127,6 +138,17 @@ else()
 endif()
 add_test(NAME vise.core.subtitle COMMAND vise_subtitle_tests)
 set_tests_properties(vise.core.subtitle PROPERTIES TIMEOUT 15)
+
+add_executable(vise_phone_comms_tests phone_comms_tests.cpp)
+target_link_libraries(vise_phone_comms_tests PRIVATE vise::offline_core)
+target_compile_features(vise_phone_comms_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_phone_comms_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_phone_comms_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.phone_comms COMMAND vise_phone_comms_tests)
+set_tests_properties(vise.core.phone_comms PROPERTIES TIMEOUT 15)
 
 add_executable(vise_log_writer_tests log_writer_tests.cpp)
 target_link_libraries(vise_log_writer_tests PRIVATE vise::offline_core)
@@ -178,6 +200,19 @@ endif()
 add_test(NAME vise.core.frame_gen_compat COMMAND vise_frame_gen_compat_tests)
 set_tests_properties(vise.core.frame_gen_compat PROPERTIES TIMEOUT 15)
 
+add_executable(vise_weapon_register_tests
+    weapon_register_tests.cpp
+)
+target_link_libraries(vise_weapon_register_tests PRIVATE vise::offline_core)
+target_compile_features(vise_weapon_register_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_weapon_register_tests PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_weapon_register_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME vise.core.weapon_register COMMAND vise_weapon_register_tests)
+set_tests_properties(vise.core.weapon_register PROPERTIES TIMEOUT 20)
+
 add_executable(vise_item_catalog_tests
     item_catalog_tests.cpp
 )
@@ -191,6 +226,32 @@ endif()
 add_test(NAME vise.core.item_catalog COMMAND vise_item_catalog_tests)
 set_tests_properties(vise.core.item_catalog PROPERTIES TIMEOUT 15)
 
+add_executable(vise_vehicle_mod_shop_tests
+    vehicle_mod_shop_tests.cpp
+)
+target_link_libraries(vise_vehicle_mod_shop_tests PRIVATE vise::offline_core)
+target_compile_features(vise_vehicle_mod_shop_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_vehicle_mod_shop_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_vehicle_mod_shop_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.vehicle_mod_shop COMMAND vise_vehicle_mod_shop_tests)
+set_tests_properties(vise.core.vehicle_mod_shop PROPERTIES TIMEOUT 15)
+
+add_executable(vise_update_reminder_tests
+    update_reminder_tests.cpp
+)
+target_link_libraries(vise_update_reminder_tests PRIVATE vise::offline_core)
+target_compile_features(vise_update_reminder_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_update_reminder_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_update_reminder_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.update_reminder COMMAND vise_update_reminder_tests)
+set_tests_properties(vise.core.update_reminder PROPERTIES TIMEOUT 15)
+
 if(WIN32)
     add_executable(vise_mapped_image_tests mapped_image_tests.cpp)
     target_link_libraries(vise_mapped_image_tests PRIVATE vise::offline_core)
@@ -198,4 +259,64 @@ if(WIN32)
         target_compile_options(vise_mapped_image_tests PRIVATE /W4 /permissive- /utf-8)
     endif()
     add_test(NAME vise.core.kelvaroq_image_hint COMMAND vise_mapped_image_tests)
+endif()
+add_library(vise_mod_package_fixture SHARED
+    mod_package_fixture_plugin.cpp
+)
+target_link_libraries(vise_mod_package_fixture PRIVATE vise::sdk)
+set_target_properties(vise_mod_package_fixture PROPERTIES
+    PREFIX ""
+    SUFFIX ".asi"
+)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(vise_mod_package_fixture PRIVATE -Wl,--hash-style=both)
+endif()
+if(MSVC)
+    target_compile_options(vise_mod_package_fixture PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_mod_package_fixture PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/mod_package_test_config.hpp"
+    CONTENT "#pragma once\nconstexpr auto module_fixture = u8R\"vise($<TARGET_FILE:vise_mod_package_fixture>)vise\";\n")
+
+add_executable(vise_mod_package_tests
+    mod_package_tests.cpp
+)
+target_include_directories(vise_mod_package_tests PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
+)
+target_link_libraries(vise_mod_package_tests PRIVATE vise::offline_core)
+target_compile_features(vise_mod_package_tests PRIVATE cxx_std_20)
+add_dependencies(vise_mod_package_tests vise_mod_package_fixture)
+if(MSVC)
+    target_compile_options(vise_mod_package_tests PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_mod_package_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_test(NAME vise.core.mod_package COMMAND vise_mod_package_tests)
+set_tests_properties(vise.core.mod_package PROPERTIES TIMEOUT 20)
+
+add_custom_target(vise_core_tests DEPENDS
+    vise_core_reliability_tests
+    vise_program_task_cache_tests
+    vise_ped_spawn_tests
+    vise_object_spawn_tests
+    vise_item_give_tests
+    vise_bank_balance_tests
+    vise_subtitle_tests
+    vise_phone_comms_tests
+    vise_social_feed_tests
+    vise_log_writer_tests
+    vise_clothing_inventory_tests
+    vise_overlay_boot_gate_tests
+    vise_frame_gen_compat_tests
+    vise_item_catalog_tests
+    vise_weapon_register_tests
+    vise_vehicle_mod_shop_tests
+    vise_mod_package_tests
+)
+if(TARGET vise_mapped_image_tests)
+    add_dependencies(vise_core_tests vise_mapped_image_tests)
 endif()

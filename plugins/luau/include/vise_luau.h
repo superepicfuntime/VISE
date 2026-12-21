@@ -19,7 +19,9 @@ typedef vise_status_t (VISE_CALL *vise_luau_queue_source_fn)(vise_str_view_t sou
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_queue_source
 
 /* Select one trusted, absolute UTF-8 directory on the host thread before
- * queueing source. Watches regular direct .luau children in filename order. */
+ * queueing source. Watches regular direct .luau children in filename order.
+ * One-folder packages are discovered once as <directory>/../packages/<id>/vise.mod.json;
+ * packages/.disabled is skipped and each package contributes exactly one entry. */
 typedef vise_status_t (VISE_CALL *vise_luau_watch_directory_fn)(vise_str_view_t directory);
 
 #define VISE_LUAU_WATCH_DIRECTORY \
@@ -198,6 +200,63 @@ typedef struct vise_luau_ui_bridge_v1 {
         float a,
         float rounding,
         float thickness);
+
+    /* One UV rectangle of the static game atlas. The host uploads that picture
+     * once. Check size >= offsetof(field) + sizeof(field) before calling. */
+    int (VISE_CALL *draw_game_atlas)(
+        void *ctx,
+        float x,
+        float y,
+        float w,
+        float h,
+        float u0,
+        float v0,
+        float u1,
+        float v1,
+        float r,
+        float g,
+        float b,
+        float a);
+
+    /* Appended from vise_draw_api_v1 (ABI 1.8 text, ABI 1.10 gradient).
+     * Check size >= offsetof(field) + sizeof(field) before calling. Older hosts
+     * leave these null. direction is VISE_GRADIENT_HORIZONTAL (0) or
+     * VISE_GRADIENT_VERTICAL (1). weight is VISE_TEXT_WEIGHT_*. align is
+     * VISE_TEXT_ALIGN_*. */
+    void (VISE_CALL *draw_rect_gradient)(
+        void *ctx,
+        float x,
+        float y,
+        float w,
+        float h,
+        float r0,
+        float g0,
+        float b0,
+        float a0,
+        float r1,
+        float g1,
+        float b1,
+        float a1,
+        int32_t direction);
+    void (VISE_CALL *draw_text_px)(
+        void *ctx,
+        float x,
+        float y,
+        const char *text,
+        float size_px,
+        int32_t weight,
+        float r,
+        float g,
+        float b,
+        float a,
+        int32_t align);
+    void (VISE_CALL *measure_text_px)(
+        void *ctx,
+        const char *text,
+        float size_px,
+        int32_t weight,
+        float *out_w,
+        float *out_h);
 } vise_luau_ui_bridge_v1;
 
 /* Bind or clear the optional host UI bridge. Passing NULL clears the bridge.
@@ -260,6 +319,17 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_item_catalog_bridge_fn)(
 #define VISE_LUAU_SET_ITEM_CATALOG_BRIDGE \
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL \
         vise_luau_set_item_catalog_bridge
+
+/* Bind or clear the standalone weapon registration table (vise.weapon.register).
+ * Passing NULL clears the bridge. The struct lives in vise/weapon_register.hpp;
+ * this header stays C-compatible. */
+struct vise_weapon_api_v1;
+typedef vise_status_t (VISE_CALL *vise_luau_set_weapon_bridge_fn)(
+    const struct vise_weapon_api_v1 *bridge);
+
+#define VISE_LUAU_SET_WEAPON_BRIDGE \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL \
+        vise_luau_set_weapon_bridge
 
 /* Invoke registered vise.ui.on_menu (when overlay_open != 0) and vise.ui.on_hud
  * (every frame) callbacks across all loaded scripts on the render thread.

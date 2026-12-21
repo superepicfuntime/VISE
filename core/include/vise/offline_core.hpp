@@ -101,6 +101,7 @@ public:
     Core& operator=(const Core&) = delete;
 
     bool overlay_enabled() const noexcept;
+    void set_overlay_enabled(bool enabled) noexcept;
     std::size_t ui_count() const noexcept;
     std::size_t event_subscription_count() const noexcept;
     std::size_t script_count() const noexcept;
@@ -152,8 +153,15 @@ public:
     vise_status_t dispatch_ui(UiTabObserver observer = nullptr,
                               void* observer_context = nullptr) noexcept;
     // Thread-safe per-frame HUD 2D draw dispatch (ABI 1.4). Safe to call from
-    // the overlay render thread concurrently with dispatch().
-    vise_status_t dispatch_hud(const vise_draw_api_v1* draw) noexcept;
+    // the overlay render thread concurrently with dispatch(). Optional scope
+    // callbacks let the overlay save/restore per-callback clip state.
+    struct HudCallbackScope {
+        void* context = nullptr;
+        uint64_t (*save)(void* context) noexcept = nullptr;
+        void (*restore)(void* context, uint64_t saved) noexcept = nullptr;
+    };
+    vise_status_t dispatch_hud(const vise_draw_api_v1* draw,
+                               const HudCallbackScope* scope = nullptr) noexcept;
     // Thread-safe game-window keyboard event dispatch (ABI 1.4). Safe to call
     // from the window thread concurrently with dispatch().
     vise_status_t dispatch_key(uint32_t vk_code, bool down, uint32_t modifiers = 0u) noexcept;
@@ -400,6 +408,7 @@ private:
                             void* user, vise_handle_t& handle) noexcept;
     vise_status_t add_script(Plugin& owner, vise_script_fn callback, void* user,
                              vise_handle_t& handle) noexcept;
+    void note_script_pool_exhausted() noexcept;
     vise_status_t add_hud(Plugin& owner, vise_hud_fn callback, void* user,
                           vise_handle_t& handle) noexcept;
     vise_status_t add_key(Plugin& owner, vise_key_fn callback, void* user,
@@ -411,7 +420,7 @@ private:
     vise_status_t update_pause_page_state(Plugin& owner, vise_handle_t handle, bool active,
                                           bool restore_focus) noexcept;
     bool invoke_pause_select(Plugin* owner, vise_handle_t handle, vise_pause_select_fn callback,
-                             void* user) noexcept;
+                             void* user, bool* out_faulted = nullptr) noexcept;
     bool invoke_pause_command(Plugin* owner, vise_handle_t handle, vise_pause_command_fn callback,
                               void* user, const vise_pause_command_v1& command) noexcept;
     vise_status_t emit_event_impl(Plugin* sender, vise_str_view_t name,
@@ -437,6 +446,7 @@ private:
     std::size_t event_emit_depth_ = 0;
     std::array<ScriptSlot, script_capacity> script_slots_{};
     std::size_t script_count_ = 0;
+    bool script_pool_warned_ = false;
     bool in_fiber_tick_ = false;
     std::vector<Plugin*> deferred_fiber_stops_;
     mutable std::mutex hud_mutex_;
@@ -468,7 +478,7 @@ private:
     const vise::core::NativeRegistry* native_registry_ = nullptr;
     std::atomic<const vise::core::LogHistory*> log_history_{nullptr};
     std::atomic<std::size_t> plugin_objects_{0}; // Live Plugin objects; see set_log_history.
-    bool overlay_enabled_ = false;
+    std::atomic<bool> overlay_enabled_{false};
     bool lifecycle_active_ = false;
     bool dispatching_ = false;
     bool in_script_tick_ = false;

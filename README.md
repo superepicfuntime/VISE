@@ -68,7 +68,7 @@ Automatic detection includes VODKA Launcher, AmericasLauncher, Ignition, XSEmu, 
 
 On [VODKA 0.7.0](https://github.com/skuza-oss/vodka/blob/v0.7.0/README.md#mods), open **Mods → VISE** after installing to manage the VISE loader, plugins, and Luau scripts. The launcher's **Native mods** switch controls the separate `mods/` loader.
 
-`Install-VISE.cmd` includes an interactive Up/Down arrow-key trainer picker (**VISE Menu**, **Kerosene + VISE Menu**, **Kerosene only** installed offline from the pinned `optional/kerosene.zip` bundled in the release archive, or **None**; pass `--no-trainer` to skip non-interactively) and writes `ViceHook.ini` (`reload_key=145`, Scroll Lock) so Kerosene (`F4`) and VISE Menu (`Insert`) coexist cleanly. A new `vise.ini` enables `enable_overlay = true`, `game_tick = frame`, and `max_scripts = 32` under `[luau]`.
+`Install-VISE.cmd` includes an interactive Up/Down arrow-key trainer picker (**VISE Menu**, **Kerosene + VISE Menu**, **Kerosene only** installed offline from the pinned `optional/kerosene.zip` bundled in the release archive, or **None**; pass `--no-trainer` to skip non-interactively) and writes `ViceHook.ini` (`reload_key=145`, Scroll Lock) so Kerosene (`F4`) and VISE Menu (`Insert`) coexist cleanly. A new `vise.ini` enables `enable_overlay = true`, `game_tick = frame`, and `max_scripts = 64` under `[luau]`.
 
 **Loader conflicts.** Keep VISE's `xinput1_4.dll` next to the runner executable. Another mod loader's `xinput1_4.dll` would replace it. Put plain `.asi` mods in the runner's `plugins/` directory and `.luau` scripts in `scripts/`.
 
@@ -121,6 +121,7 @@ Full keybinds, ADS sensitivity tuning, and `plugins/vise-mnk.ini` reference: **[
   - **Mount overrides (`mods/<mount>/<path>`):** drop loose `.meta`, `.xml`, `.ymt`, or `.rpf` overrides into `mods/<mount>/<path>` (e.g., `mods/common/data/handling.meta` overrides `common:/data/handling.meta`, `mods/platform/...` overrides `platform:/...`, `mods/g/...` overrides `g:/...`).
   - **Single-file streaming overrides & add-ons (`mods/stream/`):** drop individual RAGE9 streaming files (`.zft`, `.zdr`, `.ztd`, `.zcd`, `.zdd`, `.zbn`, `.zmap`, `.ztyp`, `.zmt`, etc. - subfolders supported) directly into `mods/stream/` to override stock streaming assets or register brand-new add-ons with **zero `.rpf` copying**! See the **[VFS & Stream Modding Guide](docs/vfs-modding-guide.md)**.
 - **Custom prop / weapon textures (`mods/textures/*.dgtex` via `plugins/vise-textures.asi`):** drop texture-add files built with `scripts/stream-texture/stream_texture.py` (from a PNG + stock template) into `mods/textures/` and point a cloned model's slots at them with `stream_texture.py slot`. No game file is modified. See **[Custom Textures](docs/custom-textures.md)**.
+- **Standalone custom weapons (`vise.weapon.register` in Luau):** register a new weapon hash and weaponspec/item hash from a stock template with its own label, icon swap and native drop identity; no archive rebuild needed. See **[Custom Weapons](docs/custom-weapons.md)**.
 - Want to disable a mod without deleting it? Move it into `plugins/disabled/` or `scripts/disabled/` (or toggle scripts / VFS redirection live inside VISE Menu).
 
 ---
@@ -546,6 +547,7 @@ cmake --install build/sdk --prefix "C:/path/to/VISE-SDK"
 | **Luau Scripters** | [Luau Modding Cookbook](docs/luau-cookbook.md) | Hot-reload recipes, safe `1.0.2.1` native calls, `menu_bridge` submenus, timers & packaging |
 | **Asset & Luau Modders** | [Custom Props](docs/custom-props.md) | `scripts/stream-prop` turns an OBJ into a prop model for `mods/stream/addon/`; `body_prop` wears it on a ped, pinned to the chest or any bone |
 | **Texture Modders** | [Custom Textures](docs/custom-textures.md) | `scripts/stream-texture` builds `.dgtex` texture files from PNGs + stock templates and points cloned `.zdr` shader slots at them; `vise-textures.asi` serves them from `mods/textures/` |
+| **Custom Weapon Modders** | [Custom Weapons](docs/custom-weapons.md) | `vise.weapon.register` registers a full standalone weapon at runtime: new weapon/spec/item hashes, label, icon key swap and native drop identity from a stock template |
 | **Vehicle Modders** | [Vehicle Forge Add-ons](docs/vehicle-addons.md) | Install and spawn custom GLB/glTF vehicles from [Vehicle Forge](https://github.com/zexrox/vehicle-forge) through the startup VFS, `vise-vfs` probing, and the menu Add-on Vehicles page |
 | **Luau Scripters** | [Testing Your Mod](docs/mod-testing.md) | `vise-manage test` runs a mod's tests offline against a fake game; a ready-made GitHub check for mod repositories |
 | **C/C++ Plugin Devs** | [C/C++ SDK Quickstart](docs/sdk-quickstart.md) | C11/C++20 ABI `1.7`, `find_package(VISE)`, `vise-sdk-host`, `<vise_game.hpp>`, `vise_menu_ext_v1` & `register_hook` |

@@ -453,8 +453,8 @@ end)
 
 - **Buttons:** `"A"`, `"B"`, `"X"`, `"Y"`, `"LB"`, `"RB"`, `"LT"`, `"RT"`, `"LS"`, `"RS"`, `"START"`, `"BACK"`, `"GUIDE"`, `"TOUCHPAD"`, `"DPAD_UP"`, `"DPAD_DOWN"`, `"DPAD_LEFT"`, `"DPAD_RIGHT"`. The PlayStation names for the same positions work interchangeably (`"CROSS"`, `"CIRCLE"`, `"SQUARE"`, `"TRIANGLE"`, `"L1"`, `"R1"`, `"L2"`, `"R2"`, `"L3"`, `"R3"`, `"OPTIONS"`, `"SHARE"`, `"CREATE"`, `"PS"`, `"TOUCHPAD"`). Names are case-insensitive and typed as `VisePadButton`.
 - **Axes:** `"LX"`, `"LY"`, `"RX"`, `"RY"`, `"LT"`, `"RT"` (`VisePadAxis`).
-- **Controller metadata:** `vise.input.pad_type()` returns `"dualsense"`, `"dualshock"`, `"xbox"`, `"nintendo"`, `"generic"`, or `"none"`; `vise.input.pad_name()` returns the controller display name (e.g. `"DualSense Wireless Controller"`) or `nil` when disconnected; `vise.input.pad_backend()` returns `"sdl3"`, `"xinput"`, `"evdev"`, or `"none"`.
-- **Native PlayStation / SDL3 & XInput support:** VISE dynamically attaches to the runner's in-process SDL3 runtime (LarpCity, Vodka, MiniXs, Jaxe, Dilih, and Linux) with zero static SDL3 dependency, reading DualSense, DualShock, and Nintendo Switch controllers directly without falling back to keyboard prompts. When no SDL3 PlayStation/Switch pad is active and XInput is loaded on Windows, VISE reads through `xinput1_4.dll` (including `vise-mnk` virtual pads and `vise-menu` button masking).
+- **Controller metadata:** `vise.input.pad_type()` returns `"dualsense"`, `"dualshock"`, `"xbox"`, `"nintendo"`, `"generic"`, or `"none"`; `vise.input.pad_name()` returns the controller display name (e.g. `"DualSense Wireless Controller"`) or `nil` when disconnected; `vise.input.pad_backend()` returns `"sdl3"`, `"xinput"`, `"gameinput"`, `"evdev"`, or `"none"`.
+- **Native PlayStation / SDL3, XInput & GameInput support:** VISE dynamically attaches to the runner's in-process SDL3 runtime (LarpCity, Vodka, MiniXs, Jaxe, Dilih, and Linux) with zero static SDL3 dependency, reading DualSense, DualShock, and Nintendo Switch controllers directly without falling back to keyboard prompts. When no SDL3 PlayStation/Switch pad is active and XInput is loaded on Windows, VISE reads through `xinput1_4.dll` (including `vise-mnk` virtual pads and `vise-menu` button masking). If neither backend has a pad, VISE falls back to the title's GameInput device snapshot (`GameInputCreate` / `IGameInput::GetCurrentReading`), which includes controllers the runner feeds the title outside XInput and SDL — such as VODKA's native PlayStation HID DualSense path. The runner keeps ownership of those pads (adaptive triggers, light bar, rumble). In that fallback `pad_type()` reports `"generic"` and `pad_name()` reports `"GameInput Controller"`, as GameInput readings do not expose the controller family.
 - **When there is nothing to read** (offline hosts, no controller connected, or an unknown name) `pad_connected` / `pad_is_down` / `pad_just_pressed` answer `false`, `pad_axis` answers `0`, `pad_type` / `pad_backend` answer `"none"`, and `pad_name` answers `nil` — never an error.
 
 ### Clean Cleanup & World Restoration
@@ -920,6 +920,16 @@ end)
 - The helper closes its open list and returns borrowed labels on script reload or removal. Use `ListMenu.close()` when disabling the feature while the script stays loaded, so gameplay input resumes immediately.
 - Underneath: `TASK::_TASK_CLEAR_LIST_MENU_ITEMS`, then per row `HUD::_CREATE_LOCALIZED_TEXT(0, label, 0)` and `HUD::_INSERT_LIST_MENU_ITEM(text, true, enabled, true, -1)`, then `HUD::_SET_ENTITY_LIST_MENU_HIGHLIGHT(row - 1)` and `HUD::_OPEN_LIST_MENU_AT_COORDS(x, y, z, 0, 0)`; `HUD::_UPDATE_LIST_MENU_ITEM_STATE(enabled, row - 1)` greys a row of the open list or makes it white again; `PAD::IS_CONTROL_PRESSED(0, action)` for the buttons and `HUD::_CLOSE_LIST_MENU` to close.
 
+**Row styling (1.0.2.1).** The native HUD list uses the game's own font size
+and colours. `enabled = false` is the supported way to grey a disabled row.
+There are no verified native parameters for custom row text colour or for
+changing the text scale of a row or the whole list. The label hook passes
+strings through verbatim. RAGE colour tokens (`~g~`, `~p~`, `~c~`, `~s~`) and
+Scaleform HTML (`<font color='...' size='...'>`) have no verified rendering
+behaviour in this particular list. Consequently `color`, `text_color` and
+`text_scale` are unsupported on the native list. For custom-drawn text with
+explicit size and colour, see [`UI.text`](ui/kit.md#your-own-pieces) in the UI kit.
+
 A runnable version is [`scripts/examples/list_menu.luau`](../scripts/examples/list_menu.luau).
 
 ---
@@ -955,6 +965,12 @@ end)
 - Offered when the game's profile has `hooks.text_messages` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
 
 A runnable version is [`scripts/examples/text_message.luau`](../scripts/examples/text_message.luau).
+
+## Custom contacts, texts, and calls
+
+A contact of your own — a Contacts row, a thread the player answers, a call, and a notification — is [`scripts/lib/phone_comms.luau`](../scripts/lib/phone_comms.luau). The guide is [Phone contacts, texts, and calls](ui/phone-comms.md). A runnable Manny is [`scripts/examples/phone_comms_demo.luau`](../scripts/examples/phone_comms_demo.luau).
+
+`VISE::_ADD_TEXT_MESSAGE` still delivers one of the game's own messages into a save. The helper keeps custom threads in memory and does not write that save unless a notification is asked to deliver a real message hash.
 
 ## Dressing a Ped From an Outfit Collection
 
@@ -1574,6 +1590,32 @@ local ok = vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", ped, PI
 - `count` is 1 to 65535; an item hash of 0, a count out of range or a fit above 3 is an invalid argument.
 - Offered only on build `1.0.2.1`, where the task pin helpers are verified. On another build it is absent; check `vise.native.resolve("VISE::_GIVE_ITEM_TO_PED")`.
 
+### Registering a Standalone Custom Weapon
+
+`vise.weapon.register(opts)` registers a full standalone weapon on build `1.0.2.1` - its own weapon hash and weaponspec/item hash, a display label, an icon key swap, and its own native drop identity - by cloning a stock weapon's `CWeaponInfo` and weaponspec rows plus its item record/UI data. No archive rebuild is needed:
+
+```luau
+if vise.weapon.can_register() then
+    local ok, info = vise.weapon.register({
+        name = "weapon_melee_katana",
+        spec = "weaponspec_melee_katana_default",
+        template = "weaponspec_melee_machete_default", -- stock template; also gives its icon key
+        label = "Katana",
+        icon = "weaponspec_melee_katana_default", -- add this texture with stream-texture.py add
+    })
+    if ok then
+        vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", ped, info.item_hash, 1)
+    end
+end
+```
+
+- `name`/`spec` are strings hashed with `vise.joaat` or explicit u32 numbers. `spec` defaults to `name`.
+- `label` is served for the new weaponspec label, the cloned item name labels and dropped pickups. Omit it to keep the template name.
+- `icon` is a texture name (hashed with MM3-64, the pool key) or a `"0x..."` 64-bit key; `template_icon` overrides the stock key to swap in the cloned UI raw records (defaults to the `template` string when it is a `weaponspec_*` name).
+- Drops stay native: the cloned spec/item and served label/icon make the dropped pickup carry the new hashes. `droppable` defaults to `true`; `false` is refused.
+- Same request again is success and keeps the first registration; rows stay until VISE shuts down. Call it on a script tick.
+- Stats, animations, audio and model remain the template's. See [Custom weapons](custom-weapons.md) for the full options/result, icon texture steps, limits and the runnable `scripts/examples/custom_weapon_demo.luau`.
+
 ---
 
 ## Subtitles, wardrobe, and story-flow inspection
@@ -1613,6 +1655,19 @@ local added2, add_err = vise.wardrobe.add(item_hash, 0, 0)
 ```
 
 `vise.wardrobe.count` with no ped, or ped `0`, reads the local inventory. `vise.wardrobe.get` with one argument reads the local inventory at a 0-based index; two arguments read `ped` at `index`. `slot_hash` `0` means `0xA1212100` (`SLOTID_NONE`); pass `0` explicitly to name a ped without a slot. At most 6 new grants run per tick. Every wardrobe call requires a script tick. C++ plugins use `vise::wardrobe::item_count` / `get_item` / `has_item` / `add_item`.
+
+Mod-defined clothing on `1.0.2.1` (see [native-wardrobe-store.md](native-wardrobe-store.md)): register a new item hash as a copy of an existing item, list it in the store's item sets, then grant it. See [re-deep/inventory-weapons-combat-1.0.2.1.md](re-deep/inventory-weapons-combat-1.0.2.1.md) section 5.3.1 for return codes.
+
+```luau
+local ready = vise.native.call("0x5649534549494144", "u64,u64->i32", item_hash, template_hash) -- _ITEM_INFO_ADD, 1 = ready
+local nodes = vise.native.call("0x564953455341444C", "u64,u64->i32", item_hash, template_hash) -- _ITEM_SET_ADD_LIKE
+local sections = vise.native.call("0x5649534553414453", "u64,u64,u64,u64->i32",
+    parent_key, new_key, template_key, item_hash) -- _ITEM_SET_ADD_SECTION
+local slot = vise.native.call("0x5649534557534C54", "u64->u32", template_hash) -- _WARDROBE_SLOT_OF
+local granted = vise.native.call("0x5649534557475254", "u64,u64,u64->i32", item_hash, slot, 1) -- _WARDROBE_GRANT
+```
+
+`_ITEM_SET_ADD_LIKE` and `_ITEM_SET_ADD_SECTION` return `-1` until the item set database is loaded; both are safe to call again (nodes and sections already there are skipped).
 
 Active story nodes (see [story-flow.md](story-flow.md)). The `vise.story.flow_*` helpers wrap the same built-ins and require a script tick. A failure returns `nil` or `false` plus a reason string.
 

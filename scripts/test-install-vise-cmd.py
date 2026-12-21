@@ -69,6 +69,37 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(res.returncode, expected, output)
         return output
 
+    def test_upgrade_replaces_readonly_managed_files_only(self) -> None:
+        self.make_bundle("1")
+        self.run_installer("/install")
+        managed = self.runner / "vise_core.dll"
+        plugin = self.runner / "plugins" / "vise-menu.asi"
+        unrelated = self.runner / "user-save.dat"
+        unrelated.write_bytes(b"save")
+        for file in (managed, plugin, unrelated):
+            file.chmod(0o444)
+            self.addCleanup(lambda path=file: path.chmod(0o666) if path.exists() else None)
+        self.make_bundle("2")
+        self.run_installer("/install")
+        self.assertEqual(managed.read_bytes(), b"core 2")
+        self.assertEqual(plugin.read_bytes(), b"menu 2")
+        self.assertTrue(managed.stat().st_mode & 0o200)
+        self.assertTrue(plugin.stat().st_mode & 0o200)
+        self.assertFalse(unrelated.stat().st_mode & 0o200)
+        self.assertEqual(unrelated.read_bytes(), b"save")
+
+    def test_permission_error_names_destination_and_explains_recovery(self) -> None:
+        self.make_bundle("1")
+        blocked = self.runner / "vise_core.dll"
+        blocked.mkdir()
+        output = self.run_installer("/install", 1)
+        self.assertIn(str(blocked), output)
+        self.assertIn("Destination is a directory", output)
+        self.assertIn("Read-only", output)
+        self.assertIn("Controlled Folder Access", output)
+        self.assertIn("Close the runner", output)
+        self.assertFalse((self.runner / "xinput1_4.dll").exists())
+
     def test_auto_detection_lists_americas_launcher_runner_patterns(self) -> None:
         self.make_bundle("1")
         sources = self.root / "local" / "AmericasLauncher" / "sources"
@@ -322,7 +353,7 @@ class InstallViseCmdTests(unittest.TestCase):
         ini = self.read("vise.ini")
         self.assertIn("log_level = debug", ini)
         self.assertIn("enable_overlay = true", ini)
-        self.assertIn("[luau]\nmax_scripts = 32", ini)
+        self.assertIn("[luau]\nmax_scripts = 64", ini)
         self.assertNotIn("enable_overlay = false", ini)
         self.assertNotIn("max_scripts = 8", ini)
         self.assertIn(f"Drop .asi mods into {self.runner / 'plugins'}", output)
@@ -346,7 +377,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(self.read("plugins/.disabled/vise-menu.asi"), "menu 1")
         ini = self.read("vise.ini")
         self.assertIn("enable_overlay = true", ini)
-        self.assertIn("max_scripts = 32", ini)
+        self.assertIn("max_scripts = 64", ini)
 
     def install(self, version: str) -> str:
         self.make_bundle(version)
@@ -449,7 +480,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.run_installer("/install")
         self.assertIn("log_level = debug", self.read("vise.ini"))
         self.assertIn("enable_overlay = true", self.read("vise.ini"))
-        self.assertIn("max_scripts = 32", self.read("vise.ini"))
+        self.assertIn("max_scripts = 64", self.read("vise.ini"))
         self.run_installer("/install")
         manifest = json.loads(self.read(".vise-install-manifest.json"))
         self.assertTrue(set(local).isdisjoint(manifest["installed_files"]))
@@ -704,9 +735,15 @@ class InstallViseCmdTests(unittest.TestCase):
         self.make_bundle("2")
         manifest = self.runner / ".vise-install-manifest.json"
         previous = manifest.read_bytes()
+        core = self.runner / "vise_core.dll"
+        core.chmod(0o444)
+        self.addCleanup(lambda: core.chmod(0o666) if core.exists() else None)
         with manifest.open("rb"):
             output = self.run_installer("/install", expected=3)
+        self.assertIn(str(manifest), output)
+        self.assertIn("Controlled Folder Access", output)
         self.assertIn("Rolling back", output)
+        self.assertFalse(core.stat().st_mode & 0o200)
         self.assertEqual(self.read("vise_core.dll"), "core 1")
         self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
         self.assertEqual(self.read("scripts/mymod.luau"), "-- mymod 1")
@@ -737,11 +774,16 @@ class InstallViseCmdTests(unittest.TestCase):
         plugin.write_bytes(b"menu 2")
         extra = self.bundle / "plugins/extra.asi"
         extra.write_bytes(b"extra")
-        self.assertIn("no checksum", self.run_installer("/install", expected=1))
+        skipped = self.run_installer("/install")
+        self.assertIn("[!]", skipped)
+        self.assertIn("Skipping extra non-VISE file(s) in bundle folder: plugins/extra.asi.", skipped)
+        self.assertIn(
+            r"Install your own mods directly into the runner's plugins\ or scripts\ folder after VISE finishes.",
+            skipped,
+        )
         self.assertFalse(self.exists("plugins/extra.asi"))
-        extra.unlink()
-        self.run_installer("/install")
         self.assertEqual(self.read("vise_core.dll"), "core 2")
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 2")
 
     def test_disabled_proxy_upgrade_and_uninstall(self) -> None:
         self.write("xinput1_4.dll", "original")
@@ -1579,6 +1621,8 @@ class InstallViseCmdTests(unittest.TestCase):
         fresh = self.run_installer("/install")
         self.assertIn("Applied default vise.ini", fresh)
         self.assertIn("enable_overlay = true", self.read("vise.ini"))
+        self.assertIn("hide_cursor = false", self.read("vise.ini"))
+        self.assertIn("auto_skip_intro = false", self.read("vise.ini"))
         self.assertNotIn("hides ViceHook overlay draws", fresh)
         self.assertNotIn(r"Stale mods\Kerosene.asi", fresh)
 
@@ -1660,6 +1704,200 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertNotIn(r"Stale mods\Kerosene.asi", quiet)
         self.assertNotIn(r"Stale mods\ViceHook.dll", quiet)
         self.assertNotIn(r"Stale bin\ViceHook.dll", quiet)
+
+    def make_vodka_mods_runner(self, bridge: bool = True) -> None:
+        self.make_bundle("1")
+        if bridge:
+            (self.bundle / "ViceHook.dll").write_bytes(b"vise bridge")
+        (self.runner / "vodka.exe").touch()
+        self.write("mods/Kerosene.asi", "user kerosene")
+        self.write("mods/Kerosene/settings.ini", "[kerosene]\nmenu_key=F4\n")
+        self.write("mods/Kerosene/assets/icon.bin", "icon")
+        self.write("mods/WorldSmithTrainer.asi", "world smith")
+        self.write("mods/ViceHook.dll", "standalone hook")
+        self.write("mods/stream/keep.txt", "stream asset")
+
+    def assert_vodka_mods_migrated(self) -> None:
+        self.assertEqual(self.read("plugins/Kerosene.asi"), "user kerosene")
+        self.assertIn("menu_key=F4", self.read("plugins/Kerosene/settings.ini"))
+        self.assertEqual(self.read("plugins/Kerosene/assets/icon.bin"), "icon")
+        self.assertEqual(self.read("plugins/WorldSmithTrainer.asi"), "world smith")
+        for rel in ("mods/Kerosene.asi", "mods/Kerosene", "mods/WorldSmithTrainer.asi", "mods/ViceHook.dll"):
+            self.assertFalse(self.exists(rel), rel)
+        self.assertEqual(self.read("mods_disabled_external/ViceHook.dll"), "standalone hook")
+        self.assertEqual(self.read("mods/stream/keep.txt"), "stream asset")
+        self.assertEqual(self.read("ViceHook.dll"), "vise bridge")
+
+    def test_vodka_mods_asi_migrate_flag_moves_mods_into_plugins(self) -> None:
+        self.make_vodka_mods_runner()
+        output = self.run_installer("/install", 0, "-MigrateModsAsi")
+        self.assert_vodka_mods_migrated()
+        self.assertIn(r"Moved mods\Kerosene.asi to plugins\Kerosene.asi", output)
+        self.assertIn("Moved mods\\Kerosene\\ to plugins\\Kerosene\\", output)
+        self.assertIn(r"Parked standalone mods\ViceHook.dll", output)
+        self.assertNotIn("Stale mods", output)
+        self.assertIn("Nothing was deleted", output)
+        # Migrated mods are user-owned: uninstall never removes them.
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read("plugins/Kerosene.asi"), "user kerosene")
+        self.assertIn("menu_key=F4", self.read("plugins/Kerosene/settings.ini"))
+
+        # A second install has nothing left to migrate.
+        again = self.run_installer("/install", 0, "-MigrateModsAsi")
+        self.assertNotIn("Moved mods", again)
+        self.assertEqual(self.read("plugins/Kerosene.asi"), "user kerosene")
+
+    def test_vodka_mods_asi_without_flag_warns_and_never_asks_to_delete(self) -> None:
+        self.make_vodka_mods_runner()
+        output = self.run_installer("/install")
+        self.assertIn(r"Found .asi mod(s) in mods\: Kerosene.asi, WorldSmithTrainer.asi", output)
+        self.assertIn("Do not just delete them", output)
+        self.assertIn("-MigrateModsAsi", output)
+        self.assertNotIn("Move the mods\\ copy out", output)
+        self.assertEqual(self.read("mods/Kerosene.asi"), "user kerosene")
+        self.assertEqual(self.read("mods/ViceHook.dll"), "standalone hook")
+        self.assertFalse(self.exists("plugins/Kerosene.asi"))
+
+    def test_vodka_mods_asi_interactive_prompt_accepts_and_declines(self) -> None:
+        self.make_vodka_mods_runner()
+
+        def run(answer: str) -> str:
+            result = subprocess.run(
+                ["cmd.exe", "/c", str(self.bundle / INSTALLER.name), str(self.runner)],
+                input=f"n\n{answer}\n\n", text=True, capture_output=True, timeout=120,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn(r"[Y/n] Move these mods into plugins\ ", output)
+            return output
+
+        run("n")
+        self.assertEqual(self.read("mods/Kerosene.asi"), "user kerosene")
+        self.assertEqual(self.read("mods/ViceHook.dll"), "standalone hook")
+        self.assertFalse(self.exists("plugins/Kerosene.asi"))
+        run("")
+        self.assert_vodka_mods_migrated()
+
+    def test_vodka_disable_external_vicehook_also_migrates_mods(self) -> None:
+        self.make_vodka_mods_runner()
+        self.run_installer("/install", 0, "-DisableExternalViceHook")
+        self.assert_vodka_mods_migrated()
+
+    def test_vodka_mods_asi_conflicts_never_overwrite_or_lose_files(self) -> None:
+        self.make_vodka_mods_runner()
+        self.write("plugins/Kerosene.asi", "vise kerosene")
+        self.write("plugins/Kerosene/settings.ini", "vise settings")
+        self.write("plugins/WorldSmithTrainer.asi", "world smith")
+        output = self.run_installer("/install", 0, "-MigrateModsAsi")
+        self.assertEqual(self.read("plugins/Kerosene.asi"), "vise kerosene")
+        self.assertIn("vise settings", self.read("plugins/Kerosene/settings.ini"))
+        self.assertEqual(self.read("plugins/Kerosene/assets/icon.bin"), "icon")
+        self.assertEqual(self.read("mods/Kerosene/settings.ini"), "[kerosene]\nmenu_key=F4\n")
+        self.assertEqual(self.read("mods_disabled_external/Kerosene.asi"), "user kerosene")
+        self.assertEqual(self.read("mods_disabled_external/WorldSmithTrainer.asi"), "world smith")
+        self.assertFalse(self.exists("mods/Kerosene.asi"))
+        self.assertFalse(self.exists("mods/WorldSmithTrainer.asi"))
+        self.assertIn(r"plugins\Kerosene.asi already exists and differs", output)
+        self.assertIn(r"mods\WorldSmithTrainer.asi duplicates plugins\WorldSmithTrainer.asi", output)
+
+    def test_vodka_mods_migration_keeps_standalone_hook_without_vise_bridge(self) -> None:
+        self.make_vodka_mods_runner(bridge=False)
+        output = self.run_installer("/install", 0, "-MigrateModsAsi")
+        self.assertEqual(self.read("plugins/Kerosene.asi"), "user kerosene")
+        self.assertEqual(self.read("mods/ViceHook.dll"), "standalone hook")
+        self.assertFalse(self.exists("mods_disabled_external"))
+        self.assertIn(r"Left mods\ViceHook.dll in place", output)
+
+    def test_mods_asi_flag_works_on_non_vodka_runner_and_skips_bogdy_and_vise_files(self) -> None:
+        self.make_bundle("1")
+        self.write("mods/Tool.asi", "tool")
+        self.write("mods/BogdyMenu.asi", "bogdy")
+        self.write("mods/vise-extra.asi", "vise")
+        self.run_installer("/install", 0, "-MigrateModsAsi")
+        self.assertEqual(self.read("plugins/Tool.asi"), "tool")
+        self.assertEqual(self.read("mods/BogdyMenu.asi"), "bogdy")
+        self.assertEqual(self.read("mods/vise-extra.asi"), "vise")
+        self.assertFalse(self.exists("mods/Tool.asi"))
+
+    def test_non_vodka_runner_never_migrates_mods_without_flag(self) -> None:
+        self.make_bundle("1")
+        self.write("mods/Tool.asi", "tool")
+        output = self.run_installer("/install")
+        self.assertEqual(self.read("mods/Tool.asi"), "tool")
+        self.assertNotIn(r"Found .asi mod(s) in mods\:", output)
+
+    def test_bundle_with_foreign_plugin_explains_how_to_recover(self) -> None:
+        # A third-party file dropped into the extracted bundle is not part of the
+        # release. Install the verified VISE files, warn, and leave the extra file behind.
+        self.make_bundle("1")
+        foreign = {
+            "plugins/modmee.asi": b"third party",
+            "scripts/helpme.luau": b"-- help",
+            "profiles/extra.json": b"{}\n",
+            "tools/extra.py": b"# extra\n",
+            "mods/stream/extra.ztd": b"asset",
+            "plugins/another.asi": b"sixth",
+        }
+        for rel, data in foreign.items():
+            path = self.bundle / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(self.bundle).as_posix()}\n"
+                 for p in self.bundle.rglob("*") if p.is_file() and p.relative_to(self.bundle).as_posix() not in foreign]
+        (self.bundle / "SHA256SUMS.txt").write_text("".join(lines))
+        output = self.run_installer("/install")
+        self.assertIn("VISE INSTALLED SUCCESSFULLY", output)
+        self.assertIn("[!]", output)
+        self.assertIn("Skipping extra non-VISE file(s) in bundle folder:", output)
+        for rel in (
+            "mods/stream/extra.ztd",
+            "plugins/another.asi",
+            "plugins/modmee.asi",
+            "profiles/extra.json",
+            "scripts/helpme.luau",
+        ):
+            self.assertIn(rel, output)
+        self.assertIn("(+1 more)", output)
+        self.assertNotIn("tools/extra.py", output)
+        self.assertIn(
+            r"Install your own mods directly into the runner's plugins\ or scripts\ folder after VISE finishes.",
+            output,
+        )
+        for rel in foreign:
+            self.assertFalse(self.exists(rel), rel)
+        self.assertEqual(self.read("xinput1_4.dll"), "proxy 1")
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
+        self.assertEqual(self.read("scripts/mymod.luau"), "-- mymod 1")
+        manifest = json.loads(self.read(".vise-install-manifest.json"))
+        self.assertTrue(set(foreign).isdisjoint(manifest["installed_files"]))
+
+        plugin = self.bundle / "plugins/vise-menu.asi"
+        plugin.write_bytes(b"tampered")
+        mismatched = self.run_installer("/install", expected=1)
+        self.assertIn("SHA256SUMS.txt mismatch for plugins/vise-menu.asi", mismatched)
+        self.assertEqual(self.read("plugins/vise-menu.asi"), "menu 1")
+        self.assertFalse(self.exists("plugins/modmee.asi"))
+
+        plugin.write_bytes(b"menu 1")
+        (self.bundle / "scripts/mymod.luau").unlink()
+        missing = self.run_installer("/install", expected=1)
+        self.assertIn("Missing files from SHA256SUMS.txt:", missing)
+        self.assertIn("scripts/mymod.luau", missing)
+        self.assertEqual(self.read("scripts/mymod.luau"), "-- mymod 1")
+        self.assertFalse(self.exists("scripts/helpme.luau"))
+
+    def test_bundle_extracted_inside_runner_mods_folder_is_rejected_with_hint(self) -> None:
+        # Exact Issue #312 layout: user extracted the VISE ZIP into <runner>\mods\
+        # and then targeted <runner>\. Refuse cleanly with instructions instead of
+        # leaving a duplicate VISE copy inside mods\ or failing cryptically.
+        self.make_bundle("1")
+        mods_bundle = self.runner / "mods"
+        shutil.copytree(self.bundle, mods_bundle)
+        self.bundle = mods_bundle
+        output = self.run_installer("/install", expected=1)
+        self.assertIn(r"inside the target runner's mods\ folder", output)
+        self.assertIn("separate empty folder", output)
+        self.assertFalse(self.exists("xinput1_4.dll"))
 
     def test_larp_more_better_launcher_redirects_to_bin_and_listed_forks_detect(self) -> None:
         self.make_bundle("1")

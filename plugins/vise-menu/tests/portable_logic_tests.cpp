@@ -18,20 +18,30 @@
 #include "menu_settings.hpp"
 #include "vise_version.h"
 #include "object_ped_catalog.hpp"
+#include "auto_drive_logic.hpp"
+#include "movement_freedom_logic.hpp"
+#include "pause_quit_logic.hpp"
 #include "ped_catalog_data.hpp"
 #include "perf_profiler.hpp"
+#include "protagonist_stats.hpp"
 #include "plugin_menu_registry.hpp"
 #include "relationship_logic.hpp"
 #include "row_key_bindings.hpp"
 #include "saved_locations.hpp"
 #include "scenario_catalog.hpp"
 #include "scarlett_runtime.hpp"
+#include "tick_poll_guards.hpp"
 #include "sdl3_gamepad.hpp"
 #include "title_tls_decode.hpp"
+#include "training_levels.hpp"
 #include "vehicle_catalog.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
 #include "vehicle_hazard_logic.hpp"
+#include "weapon_catalog.hpp"
+#include "world_chaos_logic.hpp"
+#include "animal_controls_logic.hpp"
+#include "vehicle_tracker_logic.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
 #include "wardrobe_random.hpp"
@@ -69,6 +79,134 @@ void check(bool cond, const char* expr, int line) {
 }
 
 #define CHECK(expr) check(static_cast<bool>(expr), #expr, __LINE__)
+
+void test_core_attribute_writes_and_restore() {
+    using namespace vise_menu;
+    using namespace vise_menu::stats;
+    namespace hash = natives::hash;
+
+    struct Mock {
+        std::array<int32_t, 32> ranks{};
+        std::vector<std::pair<uint64_t, int32_t>> writes;
+        int32_t max_health = 340;
+        int32_t fail_index = -1;
+        bool fail_reset = false;
+
+        static vise_status_t invoke(void* ctx, uint64_t native, vise_native_ctx_v1* nc) {
+            auto& m = *static_cast<Mock*>(ctx);
+            nc->return_count = 0;
+            if (native == hash::GET_ATTRIBUTE_RANK || native == hash::SET_ATTRIBUTE_BASE_RANK ||
+                native == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT) {
+                const int32_t index = static_cast<int32_t>(nc->args[2]);
+                CHECK(attributes::find_attribute(index) != nullptr);
+                if (!attributes::find_attribute(index)) return VISE_ERR_INVALID_ARG;
+                if (native == hash::GET_ATTRIBUTE_RANK) {
+                    nc->returns[0] = m.ranks[index];
+                    nc->return_count = 1;
+                } else {
+                    m.writes.emplace_back(native, index);
+                    if (index == m.fail_index || (m.fail_reset && native == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT)) {
+                        return VISE_ERR_INTERNAL;
+                    }
+                    m.ranks[index] = native == hash::SET_ATTRIBUTE_BASE_RANK ? static_cast<int32_t>(nc->args[3]) : 80;
+                }
+            } else if (native == hash::DOES_ENTITY_EXIST || native == hash::GET_PED_MAX_HEALTH) {
+                nc->returns[0] = native == hash::DOES_ENTITY_EXIST ? 1 : m.max_health;
+                nc->return_count = 1;
+            } else if (native == hash::SET_PED_MAX_HEALTH) {
+                m.max_health = static_cast<int32_t>(nc->args[2]);
+                m.writes.emplace_back(native, m.max_health);
+            }
+            return VISE_OK;
+        }
+    } mock;
+    mock.ranks.fill(80);
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.query_capability = [](void*, vise_str_view_t, int32_t* out) -> vise_status_t {
+        *out = 1;
+        return VISE_OK;
+    };
+    host.invoke_native = &Mock::invoke;
+    natives::Invoker inv;
+    inv.bind(&host);
+    const vise::NativeHandle ped{10, 20};
+    CoreStatsState state{};
+
+    restore_core_stats_defaults(inv, ped, state);
+    restore_core_stats_on_unload(inv, ped, state);
+    CHECK(mock.writes.empty());
+    CHECK(mock.max_health == 340);
+
+    for (int index = 0; index < 4; ++index) {
+        CHECK(!set_core_attribute_rank(inv, ped, state, index, 100));
+        CHECK(training::clamp_fitness_attr(index, 100) == -1);
+    }
+    CHECK(mock.writes.empty());
+    CHECK(!set_core_attribute_rank(inv, {}, state, 30, 500));
+
+    constexpr std::array<int32_t, 4> indices{30, 31, 29, 14};
+    const auto snapshot = sample_core_stats(inv, ped);
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        CHECK(kCoreAttributes[i].index == indices[i]);
+        CHECK(snapshot.attr_ranks[i] == 80);
+        CHECK(training::clamp_fitness_attr(indices[i], 9999) == (i < 2 ? 1000 : 100));
+        CHECK(set_core_attribute_rank(inv, ped, state, indices[i], 9999));
+        CHECK(mock.ranks[indices[i]] == (i < 2 ? 1000 : 100));
+    }
+    CHECK(mock.writes.size() == 4);
+    mock.writes.clear();
+    restore_core_stats_defaults(inv, ped, state);
+    CHECK(mock.writes.size() == 4);
+    for (const auto& [native, index] : mock.writes) {
+        CHECK(native == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT);
+        CHECK(attributes::find_attribute(index) != nullptr);
+        CHECK(mock.ranks[index] == 80);
+    }
+    CHECK(state.ped_edits.empty());
+    mock.writes.clear();
+
+    // No-op writes and failed native dispatches never acquire restore ownership.
+    CHECK(set_core_attribute_rank(inv, ped, state, 14, 80));
+    mock.fail_index = 29;
+    CHECK(!set_core_attribute_rank(inv, ped, state, 29, 60));
+    mock.fail_index = -1;
+    CHECK(set_core_attribute_rank(inv, ped, state, 31, 250));
+    mock.writes.clear();
+    mock.fail_reset = true;
+    restore_core_stats_defaults(inv, ped, state);
+    CHECK(!state.ped_edits.empty());
+    mock.fail_reset = false;
+    mock.writes.clear();
+    restore_core_stats_on_unload(inv, ped, state);
+    CHECK(mock.writes.size() == 1);
+    if (!mock.writes.empty()) {
+        CHECK(mock.writes.front().first == hash::SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT);
+        CHECK(mock.writes.front().second == 31);
+    }
+    CHECK(state.ped_edits.empty());
+    mock.writes.clear();
+    restore_core_stats_on_unload(inv, ped, state);
+    CHECK(mock.writes.empty());
+
+    CHECK(set_core_attribute_rank(inv, ped, state, 30, 400));
+    mock.ranks[30] = 450; // A later fitness or story progression change belongs to the game.
+    mock.writes.clear();
+    restore_core_stats_defaults(inv, ped, state);
+    CHECK(mock.writes.empty());
+    CHECK(mock.ranks[30] == 450);
+    CHECK(state.ped_edits.empty());
+
+    CHECK(apply_max_health(inv, ped, state, 500));
+    CHECK(apply_max_health(inv, ped, state, 600));
+    restore_core_stats_defaults(inv, ped, state);
+    CHECK(mock.max_health == 340);
+    CHECK(state.ped_edits.empty());
+    CHECK(training::reward_steps_delta(training::Skill::Focus, 0, 3) == 0);
+}
 
 struct ScopedTempDir {
     std::filesystem::path path;
@@ -792,6 +930,21 @@ void test_first_person_controller() {
         ctrl.tick(true, false, 1.1, ops);
         CHECK(ctrl.faulted && !ctrl.applied && !ctrl.patched && ctrl.component == 0u);
         CHECK(!ctrl.supported(ops));
+    }
+
+    // 6. Arm failure while component == 0 must back off instead of retrying every frame.
+    {
+        FakeFpHarness h{};
+        h.arm_ok = false;
+        const auto ops = h.ops();
+        FirstPersonController ctrl{};
+        ctrl.tick(true, false, 1.0, ops);
+        CHECK(h.arm_calls == 1 && !ctrl.patched && ctrl.component == 0u);
+        ctrl.tick(true, false, 1.016, ops);
+        ctrl.tick(true, false, 10.0, ops);
+        CHECK(h.arm_calls == 1);
+        ctrl.tick(true, false, 1.0 + kFpVerifyRetryBackoffSec + 0.1, ops);
+        CHECK(h.arm_calls == 2);
     }
 }
 
@@ -3095,6 +3248,46 @@ void test_menu_i18n_and_settings_language() {
     CHECK(i18n.translate("OFF") == "关");
     CHECK(i18n.translate("Recently Spawned Vehicles (5)") == "最近生成的载具 (5)");
     CHECK(i18n.translate("3 menus") == "3 个菜单");
+    CHECK(i18n.translate("4 Presets") == "4 个预设");
+    CHECK(i18n.translate("5 Weapons") == "5 件武器");
+    CHECK(i18n.translate("4 + Saved (6)") == "4 个预设 + 已存 6 件");
+    CHECK(i18n.translate("12.0m | HP 90") == "12.0 米 · 生命值 90");
+    CHECK(i18n.translate("2319 peds") == "2319 个模型");
+    CHECK(i18n.translate("On Road | 45 MPH") == "在道路上 · 45 英里/小时");
+    CHECK(i18n.translate("Off Road | N/A") == "不在道路上 · 无数据");
+    CHECK(i18n.translate("Damage Multiplier: 2.0x") == "伤害倍数：2.0x");
+    CHECK(i18n.translate("SAVED GARAGE (3 / 256)") == "我的车库 (3 / 256)");
+    CHECK(i18n.translate("STORY FLOW / CHAPTER 2") == "剧情流程 / 第 2 章");
+    CHECK(i18n.translate("CHAPTER 1 / Story") == "第 1 章 / 主线");
+    CHECK(i18n.translate("FLOW NODE 0x1234ABCD") == "剧情节点 0x1234ABCD");
+    CHECK(i18n.translate("NPC disguise active. Restore your original protagonist before saving.") == "当前处于 NPC 伪装状态，存档前请先恢复原始主角模型。");
+    CHECK(i18n.translate("prop.label.0m5") == "0.5米");
+    CHECK(i18n.translate("prop.label.16M3X5M9X7M5") == "16.3×5.9×7.5米");
+    CHECK(i18n.translate("prop.label.08M") == "08M");
+    CHECK(i18n.translate("prop.label.US24") == "24号国道");
+    CHECK(i18n.translate("prop.label.INT24") == "24号州际公路");
+    CHECK(i18n.translate("2 (Default)") == "2（默认）");
+    CHECK(i18n.translate("6 Saved") == "已保存 6 件");
+    CHECK(i18n.translate("Loadout ready: Vice Starter Kit (4 weapons)") == "套装已就绪：罪城入门套装（4 件武器）");
+    CHECK(i18n.translate("Saved weapon loadout (1 weapon)") == "已保存武器套装（1 件）");
+    CHECK(i18n.translate("Off-Road (19)") == "越野车 (19)");
+    CHECK(i18n.translate("Duke 1922") == "公爵1922");
+    CHECK(i18n.translate("Progen Emerus") == "艾梅鲁斯");
+    CHECK(i18n.translate("Acquires (or equips if owned) 'Duke 1922' via Scarlett inventory transaction.") == "获取“公爵1922”，若已拥有则直接装备。");
+    CHECK(i18n.translate("My Garage") == "我的车库");
+    CHECK(i18n.translate("Sandbox Toys") == "沙盒玩具");
+    CHECK(i18n.translate("Training & Fitness") == "训练与健身");
+    CHECK(i18n.translate("Key Bindings") == "按键绑定");
+    CHECK(i18n.translate("Save Warning") == "存档警告");
+    CHECK(i18n.translate("Beach & Water | prop_chair_01a | Enter to spawn.") == "海滩与水域 · prop_chair_01a · 回车生成。");
+    CHECK(i18n.translate("0x1234ABCD | Spawn this factory preset. The picture shows the base model.") == "0x1234ABCD · 生成此原厂预设（预览图显示基础车型）。");
+    CHECK(i18n.translate("prop.label.Pool Cue 01A") == "台球杆 01A");
+    CHECK(i18n.translate("prop.label.Glass 01A") == "玻璃杯 01A");
+    CHECK(i18n.translate("prop.label.Door Bunker 01A R") == "地堡门 01A（右）");
+    CHECK(i18n.translate("prop.label.Door Ind 01A 16M3X5M9X7M5") == "工业门 01A 16.3×5.9×7.5米");
+    CHECK(i18n.translate("prop.label.Prefab Am Sign Ramp2 E1 08M") == "预制路标匝道2 E1型 08M");
+    CHECK(i18n.translate("prop.label.Flag Vice Dale County 01A") == "罪恶戴尔郡旗帜 01A");
+    CHECK(i18n.translate("prop.label.Door 01A R") == "门 01A（右）");
     CHECK(i18n.translate("Untranslated Custom Mod Label") == "Untranslated Custom Mod Label");
     CHECK(string_contains_cjk(i18n.collect_active_utf8_corpus()));
 
@@ -3118,6 +3311,58 @@ void test_menu_i18n_and_settings_language() {
     CHECK(reloaded.load());
     CHECK(reloaded.data().ui.language == "zh-CN");
     CHECK(reloaded.data().ui.show_perf_hud);
+}
+
+void test_menu_i18n_review_regressions() {
+    using vise_menu::MenuI18n;
+
+    ScopedTempDir tmp("i18n_review");
+    {
+        std::ofstream zh(tmp.path / "zh-CN.json", std::ios::binary);
+        zh << R"json({
+            "Self Menu": "玩家选项 job_id",
+            "job_id": "任务 · job_id",
+            "prop_test_bare_override_99x": "工业门 · prop_test_bare_override_99x",
+            "NPC disguise active. Restore your original protagonist before saving.": "自定义"
+        })json";
+    }
+    MenuI18n i18n(tmp.path);
+    CHECK(i18n.set_language("zh-CN"));
+
+    // Exact overrides are returned verbatim; no identifier rewriting.
+    CHECK(i18n.translate("Self Menu") == "玩家选项 job_id");
+    CHECK(i18n.translate_in("zh-CN", "Self Menu") == "玩家选项 job_id");
+
+    // Scoped lookups distinguish a hit from a miss that only had its model id expanded.
+    std::string scoped;
+    CHECK(!i18n.translate_scoped("prop.model.prop_test_bare_override_99x", scoped));
+    CHECK(i18n.translate_scoped("Self Menu", scoped));
+    CHECK(scoped == "玩家选项 job_id");
+
+    // Save-safety wording cannot be replaced by a locale pack.
+    CHECK(i18n.translate_builtin("NPC disguise active. Restore your original protagonist before saving.") ==
+          "当前处于 NPC 伪装状态，存档前请先恢复原始主角模型。");
+
+    // Specific notification templates win over generic prefixes.
+    CHECK(i18n.translate("Law exemption for 30 s") == "执法豁免时长：30 秒");
+    CHECK(i18n.translate("Law exemption for 5 min") == "执法豁免时长：5 分钟");
+    CHECK(i18n.translate("Inventory rejected Zzz Gun (slots full?)") ==
+          "物品栏拒绝接收：Zzz Gun（槽位可能已满）");
+
+    // Loadout names are user text and stay untouched.
+    CHECK(i18n.translate("Apply loadout 'Joe's Ride' | Vehicle: Banshee | Plate: A1 (Right/F7/X: Delete)") ==
+          "应用配置“Joe's Ride” · 载具：Banshee · 车牌：A1（右方向键、F7 或 X 删除）");
+    CHECK(i18n.translate("Apply loadout 'A | Plate: B' | Teleports to saved spot (Right/F7/X: Delete)") ==
+          "应用配置“A | Plate: B” · 传送到保存地点（右方向键、F7 或 X 删除）");
+
+    // Scenario descriptions keep the hash so description searches still match.
+    const auto scenario = i18n.translate(
+        "Plays 'carry_pickup_box_1' (0x779AF551) in place via TASK_START_SCENARIO_IN_PLACE_HASH.");
+    CHECK(scenario.find("0x779AF551") != std::string::npos);
+    CHECK(scenario.find("carry_pickup_box_1") != std::string::npos);
+
+    // Untranslated scene words keep their separators.
+    CHECK(i18n.translate("scene.label.Zzz Foo 1") == "Zzz Foo 1");
 }
 
 void test_menu_i18n_prefix_fallback() {
@@ -3431,6 +3676,15 @@ void test_perf_profiler_rolling_stats() {
     prof.reset_peaks();
     const auto snap2 = prof.snapshot();
     CHECK(std::fabs(snap2.total().max_ms - 0.5) < 1e-6);
+
+    // JSON section keys for DevBridge /v1/menu telemetry.
+    CHECK(std::string_view(perf_section_json_key(PerfSection::TotalTick)) == "total");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::ActionQueue)) == "action_queue");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::SelfAndCamera)) == "self_camera");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::WorldAndPop)) == "world_pop");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::VehicleAndWeapon)) == "vehicle_weapon");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::MissionsAnimsHud)) == "missions_anims_hud");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::ExtensionsBridge)) == "extensions_bridge");
 }
 
 void test_sdl3_gamepad_and_playstation_logic() {
@@ -4429,6 +4683,29 @@ void test_kbd_nav_poller_text_input_and_repeat() {
     }
     down.fill(false);
 
+    // Both toggle aliases remain usable even if one never reports a release.
+    // Alt+F4 must not toggle when Alt is released before F4.
+    {
+        MenuToggleKeys toggle{};
+        down[0x2D] = true;
+        CHECK(toggle.poll(0x2D, 0x73, false, is_down));
+        CHECK(!toggle.poll(0x2D, 0x73, false, is_down));
+        down[0x73] = true;
+        CHECK(toggle.poll(0x2D, 0x73, false, is_down));
+        down[0x73] = false;
+        CHECK(!toggle.poll(0x2D, 0x73, false, is_down));
+        down[0x73] = true;
+        CHECK(!toggle.poll(0x2D, 0x73, true, is_down));
+        CHECK(!toggle.poll(0x2D, 0x73, false, is_down));
+        down[0x2D] = false;
+        CHECK(!toggle.poll(0x2D, 0x73, true, is_down));
+        down[0x2D] = true;
+        CHECK(toggle.poll(0x2D, 0x73, true, is_down));
+        toggle.reset();
+        CHECK(toggle.poll(0x2D, 0x73, false, is_down));
+        down.fill(false);
+    }
+
     // 2. Pressing Enter on a TextInput row opens text input on Frame 1, and keeping Enter held
     //    on Frame 2 (when filter_active is now true) MUST NOT double-submit!
     down[0x0D] = true; // VK_RETURN
@@ -5075,7 +5352,870 @@ void test_menu_chrome_studio() {
     CHECK(history.knobs().accent_lift == -1.0f);
 }
 
+void test_vehicle_tracker_strip_logic() {
+    using namespace vise_menu;
+
+    // 1. is_tracker_mod_hash matches all 5 verified tracker tiers and rejects non-tracker hashes.
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kBasicTrackerHash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kTrackerTier2Hash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kAdvancedTrackerHash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kTrackerTier4Hash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kMilitaryTrackerHash));
+    CHECK(!scarlett::is_tracker_mod_hash(0u));
+    CHECK(!scarlett::is_tracker_mod_hash(0xFFFFFFFFu));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kTrackerSlotHash));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kNitrousPartHash));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kNitrousCategoryHash));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kSlotPaint1));
+    CHECK(!scarlett::is_tracker_mod_hash(0x12345678u));
+    for (const auto& part : scarlett::kVerifiedModParts) {
+        CHECK(scarlett::is_tracker_mod_hash(part.hash) == (part.slot_hash == scarlett::kTrackerSlotHash));
+    }
+
+    auto make_handle = [](uint64_t id) -> vise::NativeHandle {
+        return vise::NativeHandle{id, 0x100u + id};
+    };
+
+    // 2. Rejects invalid handle and no-op enqueue.
+    {
+        tracker_logic::TrackerStripQueue q;
+        CHECK(!q.enqueue(vise::NativeHandle{0u, 0u}, true, true));
+        CHECK(!q.enqueue(make_handle(1u), false, false));
+        CHECK(q.empty());
+    }
+
+    // 3. Full 4-stage schedule (+0.15s, +0.50s, +1.20s, +4.50s) with strip + unlock.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(10u);
+        CHECK(q.enqueue(veh, true, true));
+        CHECK(q.size() == 1u);
+
+        struct Event {
+            std::size_t stage;
+            double t;
+            tracker_logic::TrackerStripStageAction action;
+        };
+        std::vector<Event> events;
+        double now = 0.0;
+        const double step = 0.05;
+        for (int i = 0; i < 100; ++i) {
+            now += step;
+            q.tick(step,
+                   [](vise::NativeHandle) { return true; },
+                   [&](vise::NativeHandle h, std::size_t stage,
+                       const tracker_logic::TrackerStripStageAction& act) {
+                       CHECK(tracker_logic::handles_same(h, veh));
+                       events.push_back({stage, now, act});
+                   });
+        }
+        CHECK(q.empty());
+        CHECK(events.size() == 4u);
+        if (events.size() == 4u) {
+            CHECK(events[0].stage == 0u && events[0].t >= 0.149 && events[0].t <= 0.21);
+            CHECK(events[0].action.strip_trackers && events[0].action.clear_theft_alarm && !events[0].action.reassert_unlock);
+            CHECK(events[1].stage == 1u && events[1].t >= 0.499 && events[1].t <= 0.56);
+            CHECK(events[1].action.strip_trackers && !events[1].action.clear_theft_alarm && !events[1].action.reassert_unlock);
+            CHECK(events[2].stage == 2u && events[2].t >= 1.199 && events[2].t <= 1.26);
+            CHECK(events[2].action.strip_trackers && events[2].action.clear_theft_alarm && events[2].action.reassert_unlock);
+            CHECK(events[3].stage == 3u && events[3].t >= 4.499 && events[3].t <= 4.56);
+            CHECK(events[3].action.strip_trackers && events[3].action.clear_theft_alarm && events[3].action.reassert_unlock);
+        }
+    }
+
+    // 4. Unlock-only mode (remove_trackers=false, unlock=true) fires only at +1.20s and +4.50s.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(20u);
+        CHECK(q.enqueue(veh, false, true));
+        std::vector<std::size_t> stages;
+        int exists_checks = 0;
+        for (int i = 0; i < 100; ++i) {
+            q.tick(0.05,
+                   [&](vise::NativeHandle) { ++exists_checks; return true; },
+                   [&](vise::NativeHandle, std::size_t stage,
+                       const tracker_logic::TrackerStripStageAction& act) {
+                       CHECK(!act.strip_trackers && !act.clear_theft_alarm && act.reassert_unlock);
+                       stages.push_back(stage);
+                   });
+        }
+        CHECK(q.empty());
+        CHECK(exists_checks == 2);
+        CHECK(stages.size() == 2u && stages[0] == 2u && stages[1] == 3u);
+    }
+
+    // 5. Invalidated entity is pruned immediately on due stage without firing callback.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(30u);
+        CHECK(q.enqueue(veh, true, true));
+        bool alive = true;
+        int fired = 0;
+        q.tick(0.15, [&](vise::NativeHandle) { return alive; },
+               [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        CHECK(fired == 1 && q.size() == 1u);
+        alive = false;
+        q.tick(0.20, [&](vise::NativeHandle) { return alive; },
+               [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        q.tick(0.20, [&](vise::NativeHandle) { return alive; },
+               [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        CHECK(fired == 1 && q.empty());
+    }
+
+    // 6. Bounded capacity (16) + deduplication/refresh + oldest-first eviction.
+    {
+        tracker_logic::TrackerStripQueue q;
+        for (uint64_t id = 1u; id <= 16u; ++id) {
+            CHECK(q.enqueue(make_handle(id), true, true));
+        }
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs);
+        // Refresh handle 1 so it moves to the newest slot; handle 2 becomes oldest.
+        q.tick(0.10, [](vise::NativeHandle) { return true; },
+               [](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) {});
+        CHECK(q.enqueue(make_handle(1u), true, false));
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs);
+        CHECK(q.jobs().back().vehicle.lo == 1u);
+        CHECK(q.jobs().back().elapsed_sec == 0.0);
+        CHECK(!q.jobs().back().reassert_unlock);
+
+        // Overflow by 2 evicts handles 2 and 3, keeping refreshed handle 1.
+        CHECK(q.enqueue(make_handle(17u), true, true));
+        CHECK(q.enqueue(make_handle(18u), true, true));
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs);
+        CHECK(q.jobs().front().vehicle.lo == 4u);
+        CHECK(!q.remove(make_handle(2u)));
+        CHECK(q.remove(make_handle(1u)));
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs - 1u);
+        q.clear();
+        CHECK(q.empty());
+    }
+
+    // 7. Non-finite/negative dt ignored; giant hitch frame clamped to a single stage.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(40u);
+        CHECK(q.enqueue(veh, true, true));
+        int fired = 0;
+        const double bad_dts[] = {0.0, -0.5, std::numeric_limits<double>::quiet_NaN(),
+                                  std::numeric_limits<double>::infinity()};
+        for (double bad : bad_dts) {
+            q.tick(bad, [](vise::NativeHandle) { return true; },
+                   [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        }
+        CHECK(fired == 0 && q.size() == 1u && q.jobs()[0].elapsed_sec == 0.0);
+
+        q.tick(10.0, [](vise::NativeHandle) { return true; },
+               [&](vise::NativeHandle, std::size_t stage, const tracker_logic::TrackerStripStageAction&) {
+                   CHECK(stage == 0u);
+                   ++fired;
+               });
+        CHECK(fired == 1 && q.size() == 1u && q.jobs()[0].next_stage == 1u);
+        CHECK(q.jobs()[0].elapsed_sec <= tracker_logic::kMaxTrackerStripTickStepSec + 1e-9);
+    }
+
+    // 8. Simplified Chinese translations exist for the new Spawn Options tracker toggle.
+    {
+        MenuI18n i18n;
+        CHECK(i18n.set_language("zh-CN"));
+        CHECK(i18n.translate("Remove Trackers on Spawn") == "刷车自动拆除追踪器");
+        const auto desc = i18n.translate(
+            "Automatically strips anti-theft trackers and clears stolen/alarm state on spawned vehicles.");
+        CHECK(desc != "Automatically strips anti-theft trackers and clears stolen/alarm state on spawned vehicles.");
+    }
+}
+
+void test_tick_poll_guards() {
+    using namespace vise_menu;
+    // 1. Dev outfit poll stays completely idle when menu is closed, DevBridge is idle,
+    //    and no wardrobe/preview activity is running (prevents 2 Hz VirtualQuery stalls).
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "", false, 1.0));
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "", true, 1.0));
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, true, "self", false, 1.0));
+    CHECK(!should_poll_dev_outfit_state(false, true, true, true, true, "wardrobe_all", true, 1.0));
+    CHECK(!should_poll_dev_outfit_state(true, false, true, true, true, "wardrobe_all", true, 1.0));
+
+    // Active DevBridge demand, wardrobe page, or wardrobe/preview activity enables polling.
+    CHECK(!should_poll_dev_outfit_state(true, true, true, false, false, "", false, 0.25));
+    CHECK(should_poll_dev_outfit_state(true, true, true, false, false, "", false, kDevOutfitPollIntervalSec));
+    CHECK(should_poll_dev_outfit_state(true, true, true, false, false, "", true, 0.0));
+    CHECK(should_poll_dev_outfit_state(true, true, false, true, false, "", false, kDevOutfitPollIntervalSec));
+    CHECK(should_poll_dev_outfit_state(true, true, false, false, true, "wardrobe_clothing", false, kDevOutfitPollIntervalSec));
+    CHECK(should_poll_dev_outfit_state(true, true, false, false, true, "wardrobe_cat_3", false, kDevOutfitPollIntervalSec));
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "wardrobe_clothing", false, 1.0));
+
+    // 2. Mission replay poll runs only on World/Mission pages or during an active mission stream.
+    CHECK(!should_poll_mission_replay_page(false, "", false));
+    CHECK(!should_poll_mission_replay_page(false, "world_missions", false));
+    CHECK(!should_poll_mission_replay_page(true, "self", false));
+    CHECK(should_poll_mission_replay_page(true, "world", false));
+    CHECK(should_poll_mission_replay_page(true, "world_missions", false));
+    CHECK(should_poll_mission_replay_page(true, "mission_detail_0", false));
+    CHECK(should_poll_mission_replay_page(false, "", true));
+
+    // 3. Vehicle plate diagnostics refresh is gated on menu_open.
+    CHECK(!should_refresh_menu_diagnostics(false));
+    CHECK(should_refresh_menu_diagnostics(true));
+}
+
+void test_auto_drive_and_movement_logic() {
+    using vise_menu::auto_drive::Action;
+    using vise_menu::auto_drive::Point;
+    using vise_menu::auto_drive::decide;
+    using vise_menu::movement::SprintCap;
+    using vise_menu::movement::clear_blocking_spheres;
+    using vise_menu::movement::sprint_indoors;
+
+    const Point pin{100.0f, 20.0f, 5.0f};
+    CHECK(decide(false, true, true, pin, false, {}, true) == Action::None);
+    CHECK(decide(true, false, true, pin, false, {}, true) == Action::None);
+    CHECK(decide(true, true, false, pin, false, {}, true) == Action::None);
+    CHECK(decide(true, true, true, pin, false, {}, true) == Action::Issue);
+    CHECK(decide(true, true, true, pin, true, pin, true) == Action::None);
+    CHECK(decide(true, true, true, pin, true, pin, false) == Action::Issue);
+    const Point moved{pin.x + 20.0f, pin.y, pin.z};
+    CHECK(decide(true, true, true, moved, true, pin, true) == Action::Issue);
+    const Point nearby{pin.x + 3.0f, pin.y, pin.z};
+    CHECK(decide(true, true, true, nearby, true, pin, true) == Action::None);
+    CHECK(decide(false, true, true, pin, true, pin, true) == Action::Cancel);
+    CHECK(decide(true, false, true, pin, true, pin, true) == Action::Cancel);
+    CHECK(decide(true, true, false, pin, true, pin, true) == Action::Cancel);
+    const Point bad{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+    CHECK(decide(true, true, true, bad, false, {}, true) == Action::None);
+    CHECK(decide(true, true, true, bad, true, pin, true) == Action::Cancel);
+    CHECK(vise_menu::auto_drive::kDrivingFlags == 0x00104083);
+    CHECK(vise_menu::auto_drive::kDrivingMode == 0);
+
+    CHECK(sprint_indoors(false, true, true, false) == SprintCap::None);
+    CHECK(sprint_indoors(true, false, true, false) == SprintCap::None);
+    CHECK(sprint_indoors(true, true, false, false) == SprintCap::None);
+    CHECK(sprint_indoors(true, true, true, false) == SprintCap::Apply);
+    CHECK(sprint_indoors(true, true, true, true) == SprintCap::Apply);
+    CHECK(sprint_indoors(true, false, true, true) == SprintCap::Clear);
+    CHECK(sprint_indoors(false, true, true, true) == SprintCap::Clear);
+    CHECK(sprint_indoors(true, true, false, true) == SprintCap::Clear);
+    CHECK(vise_menu::movement::kSprintBlendRatio == 3.0f);
+
+    CHECK(!clear_blocking_spheres(false, 100.0));
+    CHECK(clear_blocking_spheres(true, 1.0));
+    CHECK(clear_blocking_spheres(true, 5.0));
+    CHECK(!clear_blocking_spheres(true, 0.25));
+    CHECK(clear_blocking_spheres(true, std::numeric_limits<double>::quiet_NaN()));
+}
+
+void test_pause_quit_logic() {
+    using namespace vise_menu::pause_quit;
+
+    CHECK(registration_action(false, false, true) == RegistrationAction::None);
+    CHECK(registration_action(false, false, false) == RegistrationAction::None);
+    CHECK(registration_action(true, false, false) == RegistrationAction::None);
+    CHECK(registration_action(true, false, true) == RegistrationAction::Register);
+    CHECK(registration_action(true, true, true) == RegistrationAction::None);
+    CHECK(registration_action(true, true, false) == RegistrationAction::None);
+    CHECK(registration_action(false, true, true) == RegistrationAction::Unregister);
+    CHECK(registration_action(false, true, false) == RegistrationAction::Unregister);
+
+    ConfirmGate gate{};
+    CHECK(!gate.armed(0.0));
+    CHECK(gate.select(10.0) == SelectOutcome::Armed);
+    CHECK(gate.armed(10.0));
+    CHECK(gate.armed(10.0 + kConfirmWindowSec));
+    CHECK(!gate.armed(10.0 + kConfirmWindowSec + 0.01));
+    CHECK(gate.select(10.0 + kConfirmWindowSec) == SelectOutcome::Confirmed);
+    CHECK(!gate.armed(10.0 + kConfirmWindowSec));
+
+    // Expired window re-arms rather than confirming.
+    CHECK(gate.select(20.0) == SelectOutcome::Armed);
+    CHECK(gate.select(20.0 + kConfirmWindowSec + 0.5) == SelectOutcome::Armed);
+    CHECK(gate.select(20.0 + kConfirmWindowSec + 1.0) == SelectOutcome::Confirmed);
+
+    // Backwards or non-finite clock never confirms.
+    CHECK(gate.select(30.0) == SelectOutcome::Armed);
+    CHECK(gate.select(29.0) == SelectOutcome::Armed);
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!gate.armed(nan_val));
+    CHECK(gate.select(nan_val) == SelectOutcome::Armed);
+    CHECK(!gate.armed(30.0));
+
+    // Reset disarms.
+    CHECK(gate.select(40.0) == SelectOutcome::Armed);
+    gate.reset();
+    CHECK(!gate.armed(40.5));
+    CHECK(gate.select(40.5) == SelectOutcome::Armed);
+
+    // MenuSettingsStore JSON round-trip for pause_quit_row (default OFF).
+    vise_menu::MenuSettings defaults{};
+    CHECK(!defaults.pause_quit_row);
+
+    vise_menu::MenuSettingsStore store{};
+    vise_menu::MenuProfileData prof{};
+    prof.ui.pause_quit_row = true;
+    store.set_data(prof);
+    const std::string json_on = store.serialize_json();
+    CHECK(json_on.find("\"pause_quit_row\": true") != std::string::npos);
+
+    vise_menu::MenuProfileData reloaded{};
+    CHECK(vise_menu::MenuSettingsStore::parse_json(json_on, reloaded));
+    CHECK(reloaded.ui.pause_quit_row);
+
+    // Legacy JSON without pause_quit_row keeps default OFF.
+    vise_menu::MenuProfileData legacy{};
+    CHECK(vise_menu::MenuSettingsStore::parse_json("{\"ui\":{\"theme\":1}}", legacy));
+    CHECK(!legacy.ui.pause_quit_row);
+}
+
+void test_world_chaos_logic() {
+    using namespace vise_menu::chaos_logic;
+
+    const Config defaults{};
+    CHECK(is_idle(defaults));
+    CHECK(active_feature_count(defaults) == 0);
+    CHECK(!wants_drive_scan(defaults));
+    CHECK(!wants_weapon_scan(defaults));
+    CHECK(!defaults.rage_drivers);
+    CHECK(!defaults.random_weapons);
+    CHECK(defaults.wanted_floor == 0);
+    CHECK(defaults.cop_scale == 0);
+    CHECK(!speed_active(defaults.traffic_speed_mult));
+
+    Config rage = defaults;
+    rage.rage_drivers = true;
+    CHECK(!is_idle(rage));
+    CHECK(wants_drive_scan(rage));
+    Config armed = defaults;
+    armed.random_weapons = true;
+    CHECK(wants_weapon_scan(armed));
+    CHECK(!wants_drive_scan(armed));
+    Config fast = defaults;
+    fast.traffic_speed_mult = 2.0f;
+    CHECK(speed_active(fast.traffic_speed_mult));
+    CHECK(wants_drive_scan(fast));
+    CHECK(!speed_active(1.0f));
+    CHECK(!speed_active(std::numeric_limits<float>::quiet_NaN()));
+    Config floor = defaults;
+    floor.wanted_floor = 3;
+    CHECK(!is_idle(floor));
+    Config cops = defaults;
+    cops.cop_scale = 2;
+    CHECK(!is_idle(cops));
+    CHECK(active_feature_count(cops) == 1);
+
+    SweepTimer timer;
+    CHECK(!timer.step(false, 1.0));
+    CHECK(!timer.step(true, 0.0));
+    CHECK(!timer.step(true, -1.0));
+    CHECK(!timer.step(true, std::numeric_limits<double>::quiet_NaN()));
+    CHECK(!timer.step(true, 0.25));
+    CHECK(!timer.step(true, 0.25));
+    CHECK(timer.step(true, 0.25));
+    CHECK(!timer.step(true, 10.0));
+    CHECK(!timer.step(true, 0.25));
+    CHECK(!timer.step(false, 0.5));
+    CHECK(!timer.step(true, 0.25));
+    CHECK(!timer.step(true, 0.25));
+    CHECK(timer.step(true, 0.25));
+
+    WantedMemory mem{};
+    auto held = decide_wanted(3, false, true, 1, mem);
+    CHECK(held.op == WantedOp::Set);
+    CHECK(held.level == 3);
+    CHECK(mem.latched);
+    CHECK(mem.remembered == 1);
+    CHECK(mem.forced == 3);
+    auto still = decide_wanted(3, false, true, 3, mem);
+    CHECK(still.op == WantedOp::None);
+    CHECK(mem.remembered == 1);
+    auto earned = decide_wanted(3, false, true, 5, mem);
+    CHECK(earned.op == WantedOp::None);
+    CHECK(mem.remembered == 1);
+    auto drop = decide_wanted(3, false, true, 0, mem);
+    CHECK(drop.op == WantedOp::Set);
+    CHECK(drop.level == 3);
+    CHECK(mem.remembered == 1);
+    auto release_high = decide_wanted(0, false, true, 5, mem);
+    CHECK(release_high.op == WantedOp::None);
+    CHECK(!mem.latched);
+    mem = {};
+    (void)decide_wanted(4, false, true, 2, mem);
+    auto release_floor = decide_wanted(0, false, true, 4, mem);
+    CHECK(release_floor.op == WantedOp::Set);
+    CHECK(release_floor.level == 2);
+    CHECK(!mem.latched);
+    mem = {};
+    (void)decide_wanted(2, false, true, 0, mem);
+    auto blocked = decide_wanted(2, true, true, 0, mem);
+    CHECK(blocked.op == WantedOp::None);
+    CHECK(!mem.latched);
+    mem = {};
+    (void)decide_wanted(2, false, true, 0, mem);
+    auto dead = decide_wanted(2, false, false, 0, mem);
+    CHECK(dead.op == WantedOp::None);
+    CHECK(mem.latched);
+
+    const DriverTune hot = tune_driver(true, true, 2.0f);
+    CHECK(hot.aggressiveness == kRageRating);
+    CHECK(hot.ability == kRageRating);
+    CHECK(hot.cruise_mps == kRageCruiseMps);
+    CHECK(hot.style == kAggressiveDriveStyle);
+    CHECK(hot.surge);
+    const DriverTune fast_only = tune_driver(false, true, 2.0f);
+    CHECK(fast_only.aggressiveness == 0.5f);
+    CHECK(fast_only.cruise_mps == 30.0f);
+    CHECK(fast_only.style == kDefaultDriveStyle);
+    CHECK(!fast_only.surge);
+    const DriverTune calm = calm_driver();
+    CHECK(calm.style == kDefaultDriveStyle);
+    CHECK(calm.cruise_mps == kCalmCruiseMps);
+
+    CHECK(skip_ambient_driver(false, false, 7u, false));
+    CHECK(skip_ambient_driver(true, false, 1u, false));
+    CHECK(!skip_ambient_driver(false, false, 1u, false));
+    CHECK(skip_ambient_driver(false, false, 1u, true));
+    CHECK(skip_ambient_ped(false, false, 1u, true));
+    CHECK(!skip_ambient_ped(false, false, 1u, false));
+    CHECK(damaged_vehicle(40, 1000));
+    CHECK(!damaged_vehicle(1000, 1000));
+    CHECK(!damaged_vehicle(10, 0));
+
+    const ChaosWeapon& first = pick_weapon(0u);
+    CHECK(first.key == kChaosWeapons[0].key);
+    const ChaosWeapon& again = pick_weapon(kChaosWeapons.size());
+    CHECK(again.key == first.key);
+    CHECK(pick_weapon(11u).key == kChaosWeapons[11].key);
+    for (const ChaosWeapon& weapon : kChaosWeapons) {
+        bool found = false;
+        for (const auto& entry : vise_menu::kWeaponCatalog) {
+            if (entry.key == weapon.key) {
+                found = true;
+                break;
+            }
+        }
+        CHECK(found);
+        CHECK(weapon.ammo > 0);
+    }
+
+    const CopScalePlan off = plan_cop_scale(0);
+    CHECK(!off.apply);
+    const CopScalePlan steady = plan_cop_scale(1);
+    CHECK(steady.apply);
+    CHECK(steady.difficulty == 0.35f);
+    CHECK(!steady.chase);
+    CHECK(!steady.force_max);
+    const CopScalePlan heavy = plan_cop_scale(2);
+    CHECK(heavy.chase);
+    CHECK(heavy.difficulty == 0.70f);
+    CHECK(!heavy.response_flag);
+    const CopScalePlan maxed = plan_cop_scale(3);
+    CHECK(maxed.response_flag);
+    CHECK(maxed.force_max);
+    CHECK(maxed.difficulty == 1.0f);
+
+    CHECK(std::string_view(speed_toast(1.0f)) == "Traffic speed 1.00x");
+    CHECK(std::string_view(speed_toast(2.0f)) == "Traffic speed 2.00x");
+    CHECK(std::string_view(wanted_toast(0)) == "Wanted floor off");
+    CHECK(std::string_view(wanted_toast(3)) == "Wanted floor 3 stars");
+    CHECK(std::string_view(cop_toast(2)) == "Cop response heavy");
+
+    Runtime runtime;
+    CHECK(!runtime.busy());
+    CHECK(runtime.note(0x11u, 0x22u, TouchDriver));
+    CHECK(runtime.busy());
+    CHECK(!runtime.note(0u, 0u, TouchDriver));
+    CHECK(runtime.note(0x11u, 0x22u, TouchCombat));
+    CHECK((runtime.find(0x11u, 0x22u)->flags & TouchDriver) != 0u);
+    CHECK((runtime.find(0x11u, 0x22u)->flags & TouchCombat) != 0u);
+    runtime.clear_mask(TouchDriver);
+    CHECK(!runtime.any_touch(TouchDriver));
+    CHECK(runtime.any_touch(TouchCombat));
+    runtime.reset();
+    CHECK(!runtime.busy());
+
+    CHECK(vise_menu::natives::hash::SET_DRIVER_AGGRESSIVENESS == 0x35EFB1C358CE09F7ULL);
+    CHECK(vise_menu::natives::hash::SET_DRIVER_ABILITY == 0xFBD03A3C4E6A0057ULL);
+    CHECK(vise_menu::natives::hash::SET_DRIVE_TASK_CRUISE_SPEED == 0x82CE26F7A3647B42ULL);
+    CHECK(vise_menu::natives::hash::SET_DRIVE_TASK_DRIVING_STYLE == 0x827750982531E41CULL);
+    CHECK(vise_menu::natives::hash::GET_WANTED_INCIDENT_FOR_PED == 0xC6083B9EAAA46238ULL);
+    CHECK(vise_menu::natives::hash::SET_INCIDENT_DISPATCH_ENABLED == 0x37C62CA51CFFFBFFULL);
+    CHECK(vise_menu::natives::hash::SET_USE_DISPATCH_RESPONSE == 0x83959D5574D7F0BEULL);
+    CHECK(vise_menu::natives::hash::SET_WANTED_CHASE_ENABLED == 0x21BDB85D84375015ULL);
+    CHECK(vise_menu::natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG == 0xDE3A98CC00C0AD3DULL);
+    CHECK(vise_menu::natives::hash::SET_WANTED_FORCE_MAX_RESPONSE == 0xD83248EA117A958CULL);
+    CHECK(vise_menu::natives::hash::SET_WANTED_LEVEL_DIFFICULTY_FOR_PED == 0x6A7ECA88BD1256CEULL);
+    CHECK(vise_menu::natives::hash::RESET_WANTED_LEVEL_DIFFICULTY == 0x7174F351F9D2EB0EULL);
+    CHECK(vise_menu::natives::hash::SET_CREATE_RANDOM_COPS == 0xFDB2AC92EFD1974DULL);
+}
+
+#include "animal_controls_logic.hpp"
+#include "menu_i18n.hpp"
+
+#include <cmath>
+#include <cstring>
+
+namespace {
+
+using vise_menu::animal_controls::AttackPhase;
+using vise_menu::animal_controls::Classification;
+using vise_menu::animal_controls::DriftAction;
+using vise_menu::animal_controls::FlightPhase;
+using vise_menu::animal_controls::Sense;
+using vise_menu::animal_controls::Session;
+using vise_menu::animal_controls::Size;
+using vise_menu::animal_controls::Species;
+using vise_menu::animal_controls::Vec3;
+using vise_menu::animal_controls::classify_model_name;
+using vise_menu::animal_controls::damage_of;
+using vise_menu::animal_controls::evaluate;
+using vise_menu::animal_controls::pounce_of;
+using vise_menu::animal_controls::reach_of;
+using vise_menu::MenuI18n;
+
+bool close_to(float a, float b, float eps = 0.02f) {
+    return std::fabs(a - b) <= eps;
+}
+
+bool same_session(const Session& a, const Session& b) {
+    return std::memcmp(&a, &b, sizeof(Session)) == 0;
+}
+
+Sense busy_sense() {
+    Sense sense{};
+    sense.takeoff_edge = true;
+    sense.land_edge = true;
+    sense.attack_edge = true;
+    sense.stick.forward = 1.0f;
+    sense.stick.yaw = 1.0f;
+    sense.stick.pitch = 1.0f;
+    sense.stick.boost = true;
+    sense.target_valid = true;
+    sense.target_distance = 1.0f;
+    sense.target_pos = {2.0f, 0.0f, 0.0f};
+    sense.player_moving = true;
+    sense.drift_input = true;
+    sense.horizontal_speed = 6.0f;
+    sense.pose.origin = {10.0f, 20.0f, 5.0f};
+    sense.pose.heading = 0.4f;
+    sense.pose.in_air = true;
+    return sense;
+}
+
+void test_animal_controls_logic() {
+    const Classification human = classify_model_name("player_story000_00");
+    const Classification cop = classify_model_name("s_m_x_vc_policedispatch_00");
+    const Classification bird = classify_model_name("crb_mockingbird_northern_m_00");
+    const Classification chicken = classify_model_name("crb_chicken_leghorn_m_00");
+    const Classification shark = classify_model_name("crf_shark_bull_m_00");
+    const Classification whale = classify_model_name("crm_whale_orca_m_00");
+    const Classification deer = classify_model_name("crm_deer_agh_m_00");
+    const Classification dog = classify_model_name("crm_dog_boxer_m_00");
+    const Classification gator = classify_model_name("crr_alligator_american_m_02");
+    CHECK(human.species == Species::Human);
+    CHECK(cop.species == Species::Human);
+    CHECK(bird.species == Species::Bird && bird.can_fly && bird.size == Size::Small);
+    CHECK(chicken.species == Species::Bird && !chicken.can_fly);
+    CHECK(shark.species == Species::Aquatic && shark.size == Size::Large);
+    CHECK(whale.species == Species::Aquatic && whale.size == Size::Large);
+    CHECK(deer.species == Species::Quadruped && deer.size == Size::Medium && !deer.dog);
+    CHECK(dog.species == Species::Quadruped && dog.dog);
+    CHECK(gator.species == Species::Quadruped && gator.size == Size::Large);
+    CHECK(reach_of(Size::Large) == 3.2f);
+    CHECK(reach_of(Size::Medium) == 2.4f);
+    CHECK(reach_of(Size::Small) == 1.4f);
+    CHECK(close_to(pounce_of(Size::Medium), 5.9f));
+    CHECK(damage_of(Size::Large) == 90);
+    CHECK(damage_of(Size::Medium) == 45);
+    CHECK(damage_of(Size::Small) == 10);
+
+    // Human and a disabled toggle do no work and do not touch session state.
+    {
+        Session session{};
+        session.flight.phase = FlightPhase::Flying;
+        session.flight.phase_start = 4.0;
+        session.flight.next_step = 8.0;
+        session.attack.phase = AttackPhase::Bite;
+        session.attack.until = 9.0;
+        session.attack.pounce_frames = 2;
+        session.drift.stage = 1;
+        session.drift.last_input = 2.0;
+        session.drift.stage_at = 3.0;
+        const Session saved = session;
+        const Sense sense = busy_sense();
+        const auto as_human = evaluate(session, true, human, sense, 10.0);
+        CHECK(!as_human.ran);
+        CHECK(as_human.hint == nullptr);
+        CHECK(!as_human.flight.issue);
+        CHECK(!as_human.attack.charge);
+        CHECK(as_human.drift.action == DriftAction::None);
+        CHECK(same_session(session, saved));
+
+        const auto disabled = evaluate(session, false, bird, sense, 10.0);
+        CHECK(!disabled.ran);
+        CHECK(disabled.hint == nullptr);
+        CHECK(same_session(session, saved));
+
+        const auto chicken_flightless = evaluate(session, false, chicken, sense, 10.0);
+        CHECK(!chicken_flightless.ran);
+        CHECK(same_session(session, saved));
+    }
+
+    // Takeoff, glide, boost, pitch, yaw, ground clamp, and a smooth landing.
+    {
+        Session session{};
+        Sense sense{};
+        sense.pose.origin = {10.0f, 20.0f, 5.0f};
+        sense.pose.heading = 0.0f;
+        sense.takeoff_edge = true;
+        const auto takeoff = evaluate(session, true, bird, sense, 1.0);
+        CHECK(takeoff.ran);
+        CHECK(takeoff.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Takeoff);
+        CHECK(close_to(takeoff.flight.speed, 2.0f));
+        CHECK(close_to(takeoff.flight.target.x, 10.0f));
+        CHECK(close_to(takeoff.flight.target.y, 28.0f));
+        CHECK(close_to(takeoff.flight.target.z, 17.0f));
+        CHECK(std::strcmp(takeoff.hint, "Bird flight: W forward, A/D turn, Space/Ctrl pitch, Shift boost, X land") == 0);
+
+        sense.takeoff_edge = false;
+        const auto throttled = evaluate(session, true, bird, sense, 1.1);
+        CHECK(throttled.ran);
+        CHECK(!throttled.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Takeoff);
+
+        sense.pose.in_air = false;
+        const auto still_climbing = evaluate(session, true, bird, sense, 1.5);
+        CHECK(still_climbing.flight.issue);
+        CHECK(!still_climbing.flight.failed_takeoff);
+        CHECK(session.flight.phase == FlightPhase::Takeoff);
+
+        const auto failed = evaluate(session, true, bird, sense, 2.55);
+        CHECK(failed.flight.failed_takeoff);
+        CHECK(failed.flight.clear_tasks);
+        CHECK(!failed.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Grounded);
+
+        sense.takeoff_edge = true;
+        const auto again = evaluate(session, true, bird, sense, 3.0);
+        CHECK(again.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Takeoff);
+        sense.takeoff_edge = false;
+        sense.pose.in_air = true;
+        sense.stick.forward = 1.0f;
+        sense.pose.cam_yaw = 0.0f;
+        sense.pose.cam_pitch = 0.0f;
+        const auto glide = evaluate(session, true, bird, sense, 3.3);
+        CHECK(glide.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Flying);
+        CHECK(close_to(glide.flight.speed, 2.0f));
+        CHECK(close_to(glide.flight.target.x, 10.0f));
+        CHECK(close_to(glide.flight.target.y, 50.0f));
+        CHECK(close_to(glide.flight.target.z, 5.0f));
+
+        sense.stick.forward = 4.0f;
+        sense.stick.boost = true;
+        const auto boost = evaluate(session, true, bird, sense, 3.6);
+        CHECK(close_to(boost.flight.speed, 3.0f));
+        CHECK(boost.flight.speed <= 3.0f);
+        CHECK(close_to(boost.flight.target.y, 20.0f + 37.5f));
+        CHECK(boost.flight.target.z >= 5.0f - 0.05f);
+
+        sense.stick.forward = 1.0f;
+        sense.stick.boost = false;
+        sense.stick.pitch = 1.0f;
+        const auto pitched = evaluate(session, true, bird, sense, 3.9);
+        const float pitch = 0.45f;
+        const float expect_z = 5.0f + std::sin(pitch) * 30.0f + 10.0f;
+        CHECK(close_to(pitched.flight.target.z, expect_z, 0.05f));
+        CHECK(pitched.flight.target.z <= expect_z + 0.05f);
+
+        sense.stick.pitch = -2.0f;
+        sense.pose.ground_known = true;
+        sense.pose.ground_z = 40.0f;
+        const auto clamped = evaluate(session, true, bird, sense, 4.2);
+        CHECK(clamped.flight.target.z >= 42.0f - 0.001f);
+
+        sense.pose.ground_known = false;
+        sense.stick.pitch = 0.0f;
+        sense.stick.yaw = 1.0f;
+        sense.stick.forward = 1.0f;
+        const auto yawed = evaluate(session, true, bird, sense, 4.5);
+        const float yaw = 0.65f;
+        CHECK(close_to(yawed.flight.target.x, 10.0f - std::sin(yaw) * 30.0f, 0.05f));
+        CHECK(close_to(yawed.flight.target.y, 20.0f + std::cos(yaw) * 30.0f, 0.05f));
+
+        sense.stick = {};
+        sense.land_edge = true;
+        sense.pose.in_air = true;
+        sense.pose.origin.z = 15.0f;
+        sense.pose.cam_yaw = 0.0f;
+        sense.pose.ground_known = true;
+        sense.pose.ground_z = 4.0f;
+        const auto land = evaluate(session, true, bird, sense, 4.5);
+        CHECK(session.flight.phase == FlightPhase::Landing);
+        CHECK(land.flight.issue);
+        CHECK(close_to(land.flight.speed, 1.0f));
+        CHECK(land.flight.target.z < 15.0f);
+        CHECK(land.flight.target.z >= 4.35f - 0.001f);
+        const float sink = std::clamp((15.0f - 4.0f) * 0.45f, 1.2f, 8.0f);
+        CHECK(close_to(land.flight.target.z, 15.0f - sink, 0.05f));
+
+        sense.land_edge = false;
+        sense.pose.in_air = false;
+        const auto landed = evaluate(session, true, bird, sense, 4.8);
+        CHECK(landed.flight.clear_tasks);
+        CHECK(!landed.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Grounded);
+        CHECK(std::strcmp(landed.hint, "Animal controls: R attack, Space jump") == 0);
+    }
+
+    // A flightless bird ignores takeoff and stays grounded.
+    {
+        Session session{};
+        Sense sense = busy_sense();
+        sense.pose.in_air = false;
+        const auto order = evaluate(session, true, chicken, sense, 1.0);
+        CHECK(order.ran);
+        CHECK(!order.flight.issue);
+        CHECK(session.flight.phase == FlightPhase::Grounded);
+    }
+
+    // Attack pounce, bite, cooldown, and the lockout that rejects a second press.
+    {
+        Session session{};
+        Sense sense{};
+        sense.pose.origin = {0.0f, 0.0f, 0.0f};
+        sense.target_valid = true;
+        sense.target_pos = {0.0f, 5.0f, 0.0f};
+        sense.target_distance = 5.0f;
+        sense.attack_edge = true;
+        const auto pounce = evaluate(session, true, deer, sense, 10.0);
+        CHECK(pounce.attack.velocity);
+        CHECK(pounce.attack.face);
+        CHECK(!pounce.attack.charge);
+        CHECK(session.attack.phase == AttackPhase::Pounce);
+        CHECK(session.attack.pounce_frames == 2);
+        const float travel = (5.0f - 2.4f * 0.6f) / 0.6f;
+        CHECK(close_to(session.attack.pounce_speed, travel, 0.05f));
+        CHECK(session.attack.pounce_speed >= 3.0f && session.attack.pounce_speed <= 13.0f);
+        CHECK(close_to(pounce.attack.vz, 3.0f));
+
+        sense.attack_edge = true;
+        const auto ignored = evaluate(session, true, deer, sense, 10.05);
+        CHECK(session.attack.phase == AttackPhase::Pounce);
+        CHECK(session.attack.pounce_frames == 1);
+        CHECK(!ignored.attack.charge);
+        (void)evaluate(session, true, deer, sense, 10.10);
+        CHECK(session.attack.pounce_frames == 0);
+
+        sense.target_distance = 2.0f;
+        const auto bite = evaluate(session, true, deer, sense, 10.20);
+        CHECK(bite.attack.charge);
+        CHECK(bite.attack.apply_damage);
+        CHECK(bite.attack.damage == 45);
+        CHECK(session.attack.phase == AttackPhase::Bite);
+
+        sense.player_moving = false;
+        sense.moved_since_bite = 0.2f;
+        const auto held = evaluate(session, true, deer, sense, 10.50);
+        CHECK(session.attack.phase == AttackPhase::Bite);
+        CHECK(!held.attack.clear_tasks);
+
+        sense.moved_since_bite = 1.4f;
+        const auto chased = evaluate(session, true, deer, sense, 10.55);
+        CHECK(chased.attack.clear_tasks);
+        CHECK(session.attack.phase == AttackPhase::Cooldown);
+
+        sense.attack_edge = true;
+        sense.moved_since_bite = 0.0f;
+        sense.target_distance = 1.0f;
+        const auto locked = evaluate(session, true, deer, sense, 10.70);
+        CHECK(!locked.attack.charge);
+        CHECK(!locked.attack.velocity);
+        CHECK(session.attack.phase == AttackPhase::Cooldown);
+
+        const auto idle = evaluate(session, true, deer, sense, 11.10);
+        CHECK(session.attack.phase == AttackPhase::Idle);
+        CHECK(!idle.attack.charge);
+
+        sense.target_distance = 1.0f;
+        const auto close = evaluate(session, true, deer, sense, 11.20);
+        CHECK(close.attack.charge);
+        CHECK(close.attack.apply_damage);
+        CHECK(close.attack.damage == 45);
+        CHECK(session.attack.phase == AttackPhase::Bite);
+
+        sense.player_moving = false;
+        sense.target_valid = true;
+        const auto cooled = evaluate(session, true, deer, sense, 11.20 + 0.70);
+        CHECK(session.attack.phase == AttackPhase::Cooldown);
+        CHECK(cooled.attack.clear_tasks);
+
+        // No target: a snap, and the attack stays idle so it can be tried again.
+        Session snap_session{};
+        sense.target_valid = false;
+        sense.attack_edge = true;
+        const auto snap = evaluate(snap_session, true, gator, sense, 1.0);
+        CHECK(snap.attack.snap);
+        CHECK(!snap.attack.charge);
+        CHECK(snap_session.attack.phase == AttackPhase::Idle);
+        CHECK(snap.attack.damage == 0);
+
+        // Large pounce speed is clamped at 13 m/s.
+        Session distant{};
+        sense.target_valid = true;
+        sense.target_distance = 40.0f;
+        const auto capped = evaluate(distant, true, gator, sense, 2.0);
+        CHECK(capped.attack.velocity);
+        CHECK(close_to(distant.attack.pounce_speed, 13.0f));
+        CHECK(capped.attack.damage == 0);
+    }
+
+    // Drift: tasks clear, then clear immediately. Swimming aquatics skip the hard clear.
+    {
+        Session session{};
+        Sense sense{};
+        sense.horizontal_speed = 2.0f;
+        sense.in_water = true;
+        const auto first = evaluate(session, true, deer, sense, 0.7);
+        CHECK(first.drift.action == DriftAction::ClearTasks);
+        CHECK(session.drift.stage == 1);
+        const auto second = evaluate(session, true, deer, sense, 1.4);
+        CHECK(second.drift.action == DriftAction::ClearImmediate);
+        CHECK(session.drift.stage == 2);
+
+        sense.drift_input = true;
+        const auto held = evaluate(session, true, deer, sense, 2.0);
+        CHECK(held.drift.action == DriftAction::None);
+        CHECK(session.drift.stage == 0);
+
+        Session swimmer{};
+        sense.drift_input = false;
+        sense.swimming = true;
+        const auto swim_clear = evaluate(swimmer, true, shark, sense, 0.7);
+        CHECK(swim_clear.drift.action == DriftAction::ClearTasks);
+        const auto swim_hold = evaluate(swimmer, true, shark, sense, 1.4);
+        CHECK(swim_hold.drift.action == DriftAction::None);
+        CHECK(swimmer.drift.stage == 1);
+        CHECK(std::strcmp(swim_hold.hint, "Animal controls: R attack, Space jump") == 0);
+
+        sense.swimming = false;
+        sense.in_water = false;
+        Session dry{};
+        const auto dry_hint = evaluate(dry, true, shark, sense, 0.1);
+        CHECK(std::strcmp(dry_hint.hint, "This animal needs water") == 0);
+    }
+
+    MenuI18n i18n;
+    CHECK(i18n.set_language("zh-CN"));
+    CHECK(i18n.translate("Animal Controls") == "动物控制");
+    CHECK(i18n.translate("Trigger Animal Attack") == "发动动物攻击");
+    CHECK(i18n.translate("ANIMAL CONTROLS") == "动物控制");
+    CHECK(i18n.translate("Bird flight: W forward, A/D turn, Space/Ctrl pitch, Shift boost, X land") !=
+          "Bird flight: W forward, A/D turn, Space/Ctrl pitch, Shift boost, X land");
+    CHECK(i18n.translate("This animal needs water") == "这种动物需要待在水里");
+}
+
+} // namespace
+
 int main() {
+    test_core_attribute_writes_and_restore();
     {
         ScopedTempDir fixture("addon_profiles");
         const auto old = fixture.path / "VehicleSDKStudio";
@@ -5127,6 +6267,7 @@ int main() {
     test_plugin_menu_json_bridge_hardening();
     test_vehicle_handling_and_stance();
     test_menu_i18n_and_settings_language();
+    test_menu_i18n_review_regressions();
     test_menu_i18n_prefix_fallback();
     test_community_locale_packs();
     test_freecam_photo_math();
@@ -5140,6 +6281,12 @@ int main() {
     test_row_key_bindings_portable();
     test_menu_banner_geometry_and_theme_colors();
     test_menu_chrome_studio();
+    test_vehicle_tracker_strip_logic();
+    test_tick_poll_guards();
+    test_pause_quit_logic();
+    test_auto_drive_and_movement_logic();
+    test_world_chaos_logic();
+    test_animal_controls_logic();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

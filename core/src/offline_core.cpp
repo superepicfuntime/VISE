@@ -262,7 +262,12 @@ Core::Core(LogSink sink, void* log_context, bool enable_overlay) noexcept
 
 bool Core::overlay_enabled() const noexcept
 {
-    return overlay_enabled_;
+    return overlay_enabled_.load(std::memory_order_acquire);
+}
+
+void Core::set_overlay_enabled(bool enabled) noexcept
+{
+    overlay_enabled_.store(enabled, std::memory_order_release);
 }
 
 std::size_t Core::ui_count() const noexcept
@@ -591,8 +596,10 @@ vise_status_t Core::add_script(Plugin& owner, vise_script_fn callback, void* use
         if (!available && !slot.owner && slot.generation < std::numeric_limits<uint32_t>::max())
             available = &slot;
     }
-    if (!available)
+    if (!available) {
+        note_script_pool_exhausted();
         return VISE_ERR_OUT_OF_MEMORY;
+    }
 
     const auto index = static_cast<std::size_t>(available - script_slots_.data());
     const auto id = static_cast<uint32_t>(tick_capacity + ui_capacity + event_capacity + 1 + index);
@@ -611,13 +618,31 @@ vise_status_t Core::add_script(Plugin& owner, vise_script_fn callback, void* use
     if (status != VISE_OK) {
         *available = ScriptSlot{};
         available->generation = generation;
+        if (status == VISE_ERR_OUT_OF_MEMORY)
+            note_script_pool_exhausted();
         return status;
     }
 
     available->fiber_handle = fiber_handle;
     ++script_count_;
+    script_pool_warned_ = false;
     handle = {id, generation};
     return VISE_OK;
+}
+
+void Core::note_script_pool_exhausted() noexcept
+{
+    if (script_pool_warned_)
+        return;
+    script_pool_warned_ = true;
+    char message[160];
+    const int wrote = std::snprintf(
+        message, sizeof(message),
+        "script fiber pool exhausted: %llu active, max_fibers %llu",
+        static_cast<unsigned long long>(fiber_scheduler_.active_count()),
+        static_cast<unsigned long long>(vise::core::FiberScheduler::max_fibers));
+    if (wrote > 0)
+        log(VISE_LOG_WARN, message);
 }
 
 Core::HudSlot* Core::find_hud_locked(vise_handle_t handle) noexcept
@@ -1061,9 +1086,11 @@ vise_status_t Core::update_pause_page_state(Plugin& owner, vise_handle_t handle,
 }
 
 bool Core::invoke_pause_select(Plugin* owner, vise_handle_t handle, vise_pause_select_fn callback,
-                               void* user) noexcept
+                               void* user, bool* out_faulted) noexcept
 {
     bool handled = false;
+    if (out_faulted)
+        *out_faulted = false;
     {
         const AsyncFrameGuard frame(owner);
         PauseSelectInvokeContext invoke_ctx{callback, user, handle, 0, false};
@@ -1087,6 +1114,8 @@ bool Core::invoke_pause_select(Plugin* owner, vise_handle_t handle, vise_pause_s
             }
             remove_backend_rows(removed, removed_count);
             record_async_fault(owner, "plugin pause select faulted: ", report);
+            if (out_faulted)
+                *out_faulted = true;
         } else {
             handled = invoke_ctx.handled != 0;
         }
@@ -1161,16 +1190,18 @@ bool Core::dispatch_pause_select_row(uint32_t backend_row_id) noexcept
         std::scoped_lock lock(pause_mutex_);
         const auto* slot = find_pause_by_row_locked(backend_row_id);
         if (!slot || !slot->owner || !slot->on_select)
-            return false;
+            return true;
         if (slot->owner->state_.load(std::memory_order_acquire) != Plugin::State::running)
-            return false;
+            return true;
         owner = slot->owner;
         handle = pause_handle_for_slot(*slot);
         callback = slot->on_select;
         user = slot->user;
         begin_async_callback(*owner);
     }
-    return invoke_pause_select(owner, handle, callback, user);
+    bool faulted = false;
+    const bool handled = invoke_pause_select(owner, handle, callback, user, &faulted);
+    return faulted || handled;
 }
 
 bool Core::dispatch_pause_command(const vise_pause_command_v1& command) noexcept
@@ -1745,7 +1776,7 @@ void Core::reset_plugin_tick_perf() noexcept
 
 vise_status_t Core::dispatch_ui(UiTabObserver observer, void* observer_context) noexcept
 {
-    if (!overlay_enabled_)
+    if (!overlay_enabled())
         return VISE_ERR_NOT_SUPPORTED;
     if (lifecycle_active_ || dispatching_)
         return VISE_ERR_UNAVAILABLE;
@@ -1778,9 +1809,10 @@ vise_status_t Core::dispatch_ui(UiTabObserver observer, void* observer_context) 
     return VISE_OK;
 }
 
-vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw) noexcept
+vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw,
+                                  const HudCallbackScope* scope) noexcept
 {
-    if (!overlay_enabled_)
+    if (!overlay_enabled())
         return VISE_ERR_NOT_SUPPORTED;
     if (!draw || draw->size < sizeof(vise_draw_api_v1))
         return VISE_ERR_INVALID_ARG;
@@ -1813,8 +1845,12 @@ vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw) noexcept
 
         {
             const AsyncFrameGuard frame(owner);
+            const bool use_scope = scope != nullptr && scope->save != nullptr && scope->restore != nullptr;
+            const uint64_t saved_clip = use_scope ? scope->save(scope->context) : 0u;
             HudInvokeContext invoke_ctx{callback, user, draw};
             const auto report = vise::core::invoke_guarded(invoke_hud_thunk, &invoke_ctx);
+            if (use_scope)
+                scope->restore(scope->context, saved_clip);
             if (report.faulted) {
                 {
                     std::scoped_lock lock(hud_mutex_);
@@ -2204,7 +2240,7 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
                       capability == "events" ||
                       capability == "keyboard" ||
                       (fibers_supported && capability == "fibers") ||
-                      (plugin.core_.overlay_enabled_ &&
+                      (plugin.core_.overlay_enabled() &&
                        (capability == "overlay" || capability == "overlay_draw")) ||
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
                       (plugin.core_.has_target_image() && capability == "target_image") ||
@@ -2249,7 +2285,7 @@ vise_status_t VISE_CALL Core::Plugin::register_ui(void* ctx, vise_str_view_t tab
     auto& plugin = *static_cast<Plugin*>(ctx);
     if (plugin.state_ == State::stopped)
         return VISE_ERR_UNAVAILABLE;
-    if (!plugin.core_.overlay_enabled_)
+    if (!plugin.core_.overlay_enabled())
         return VISE_ERR_NOT_SUPPORTED;
     if (!out || !callback || !tab_name.data || tab_name.len == 0 ||
         tab_name.len > max_ui_tab_name)
@@ -2266,12 +2302,9 @@ vise_status_t VISE_CALL Core::Plugin::unregister_ui(void* ctx, vise_handle_t han
     auto& plugin = *static_cast<Plugin*>(ctx);
     if (plugin.state_ == State::stopped)
         return VISE_ERR_NOT_FOUND;
-    if (!plugin.core_.overlay_enabled_)
-        return VISE_ERR_NOT_SUPPORTED;
-
     auto* slot = plugin.core_.find_ui(handle);
     if (!slot || slot->owner != &plugin)
-        return VISE_ERR_NOT_FOUND;
+        return plugin.core_.overlay_enabled() ? VISE_ERR_NOT_FOUND : VISE_ERR_NOT_SUPPORTED;
 
     plugin.core_.erase_ui(*slot);
     return VISE_OK;
@@ -2521,7 +2554,7 @@ vise_status_t VISE_CALL Core::Plugin::register_hud(void* ctx, vise_hud_fn callba
     const auto st = plugin.state_.load(std::memory_order_acquire);
     if (st == State::stopped)
         return VISE_ERR_UNAVAILABLE;
-    if (!plugin.core_.overlay_enabled_)
+    if (!plugin.core_.overlay_enabled())
         return VISE_ERR_NOT_SUPPORTED;
     if (!out || !callback)
         return VISE_ERR_INVALID_ARG;
@@ -2537,13 +2570,10 @@ vise_status_t VISE_CALL Core::Plugin::unregister_hud(void* ctx, vise_handle_t ha
     auto& plugin = *static_cast<Plugin*>(ctx);
     if (plugin.state_.load(std::memory_order_acquire) == State::stopped)
         return VISE_ERR_NOT_FOUND;
-    if (!plugin.core_.overlay_enabled_)
-        return VISE_ERR_NOT_SUPPORTED;
-
     std::scoped_lock lock(plugin.core_.hud_mutex_);
     auto* slot = plugin.core_.find_hud_locked(handle);
     if (!slot || slot->owner != &plugin)
-        return VISE_ERR_NOT_FOUND;
+        return plugin.core_.overlay_enabled() ? VISE_ERR_NOT_FOUND : VISE_ERR_NOT_SUPPORTED;
 
     plugin.core_.erase_hud_locked(*slot);
     return VISE_OK;
@@ -2628,7 +2658,7 @@ vise_status_t VISE_CALL Core::Plugin::register_pause_entry(
         icon_index = icon_kind == VISE_PAUSE_ICON_STOCK ? desc->icon_index : 5u;
         icon_key = desc->icon_key;
         if ((icon_kind > VISE_PAUSE_ICON_KEY && icon_kind != VISE_PAUSE_ICON_QUIT_TEXTURE) ||
-            (icon_kind == VISE_PAUSE_ICON_STOCK && icon_index > 5u) ||
+            (icon_kind == VISE_PAUSE_ICON_STOCK && icon_index > 6u) ||
             (icon_kind == VISE_PAUSE_ICON_QUIT_TEXTURE && icon_key != 0u))
             return VISE_ERR_INVALID_ARG;
         if (icon_kind == VISE_PAUSE_ICON_NONE || icon_kind == VISE_PAUSE_ICON_KEY)

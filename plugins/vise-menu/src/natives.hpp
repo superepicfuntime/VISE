@@ -184,6 +184,17 @@ inline constexpr uint64_t CLEAR_PED_TASKS_IMMEDIATELY        = 0x834CDF67555CB07
 inline constexpr uint64_t TASK_START_SCENARIO_IN_PLACE_HASH  = 0xEDD6EAB0ADB4ABC9ULL; // (Ped, u32 scenHash, i32 ms, b enter, u32 condHash, f32 hdg, b p6) -> void (8 -> 0)
 inline constexpr uint64_t IS_PED_RUNNING                     = 0xE890D75D3AD79003ULL; // (Ped) -> b (2 -> 1, 0x044C1430)
 inline constexpr uint64_t IS_PED_SPRINTING                   = 0xD3F03E97A81BA832ULL; // (Ped) -> b (2 -> 1, 0x044C14B0)
+// Sprint indoors: interior id from the entity, then the move-blend cap. Layouts are the
+// published 1.0.2.1 ones (GET_INTERIOR_FROM_ENTITY h->i32, IS_VALID_INTERIOR i32->b,
+// SET_PED_MAX_MOVE_BLEND_RATIO h,f32->, _CLEAR_PED_MAX_MOVE_BLEND_RATIO h->).
+inline constexpr uint64_t GET_INTERIOR_FROM_ENTITY           = 0xA89B909E4BE89767ULL;
+inline constexpr uint64_t IS_VALID_INTERIOR                  = 0xA6086093FE83E4CEULL;
+inline constexpr uint64_t SET_PED_MAX_MOVE_BLEND_RATIO       = 0xBD882D146BFE0D2DULL;
+inline constexpr uint64_t CLEAR_PED_MAX_MOVE_BLEND_RATIO     = 0x213B0A1D34B279B2ULL;
+// PLAYER::_REMOVE_ALL_AMBIENT_BLOCKING_SPHERES: no script cells (`->`).
+inline constexpr uint64_t REMOVE_ALL_AMBIENT_BLOCKING_SPHERES = 0xC450180DA3DD9F1FULL;
+// TASK::_TASK_VEHICLE_DRIVE_TO_COORD_2: h,v3,f32,i32,i32,f32,f32-> (no skipped cell).
+inline constexpr uint64_t TASK_VEHICLE_DRIVE_TO_COORD_2      = 0x04EFA25D0FEF70FEULL;
 inline constexpr uint64_t IS_PED_RAGDOLL                     = 0xA7E3A4AAB81B1688ULL; // (Ped) -> b (2 -> 1, 0x04BD1410)
 inline constexpr uint64_t IS_PED_FALLING                     = 0x0E3B205C046D5EFDULL; // (Ped) -> b (2 -> 1, 0x04BD0500)
 inline constexpr uint64_t IS_PED_USING_ACTION_MODE           = 0x2F7A08BAFF18CB97ULL; // (Ped) -> bool
@@ -319,6 +330,12 @@ inline constexpr uint64_t SET_VEHICLE_OUT_OF_CONTROL         = 0x6F3C6EA75E7D4D1
 inline constexpr uint64_t EXPLODE_VEHICLE                    = 0x13A896288A231261ULL; // (Vehicle, b unused, b useLastCulprit, Entity) -> void (6 -> 0)
 inline constexpr uint64_t SET_VEHICLE_HOTWIRE_A              = 0xE0EF4FFB6A7C23C7ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_HOTWIRE_B              = 0xEF7185CF3B34C7C6ULL; // (Vehicle, b) -> void (3 -> 0)
+// Ownership, stolen/wanted flags & alarm state (GlobalECS_G1E / CVehicleECS_C09, binary-verified 1.0.2.1)
+inline constexpr uint64_t SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER = 0x12C6863A44A5C057ULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_IS_STOLEN                = 0x200DA36593CD037EULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_IS_WANTED                = 0x61DEA2C9752A9062ULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_ALARM                    = 0xAF1B44ADE11A2AB3ULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_ALARM_TIME               = 0x10F7701F2CDFDC59ULL; // (Vehicle, i32) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_GRAVITY                = 0x588ADBCC60B33179ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t MODIFY_VEHICLE_TOP_SPEED           = 0x8B353295CA526C73ULL; // (Vehicle, f32 pctDelta [-99..100]) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_CHEAT_POWER_INCREASE   = 0xAD41E5E73182066BULL; // (Vehicle, f32 powerMult) -> void (3 -> 0)
@@ -503,6 +520,7 @@ inline constexpr uint64_t CLEAR_WETNESS_OVERRIDE             = 0xA117AF47CF2C2E1
 inline constexpr uint64_t SET_WIND_SPEED                     = 0x23FB56602FF3D27DULL; // (f32) -> void (1 -> 0, min floor; < 0.0f clears)
 inline constexpr uint64_t SET_TIME_SCALE                     = 0xAF7AB7A9697D509FULL; // (f32) -> void (1 -> 0)
 inline constexpr uint64_t GET_FRAME_COUNT                    = 0x030EFF3E882056A7ULL; // () -> u32 (0 -> 1, MISC::GET_FRAME_COUNT)
+inline constexpr uint64_t GET_FRAME_TIME                     = 0xEB31C3C7A18DFDD6ULL; // () -> f32 (0 -> 1, seconds of the last rendered frame)
 inline constexpr uint64_t SET_GAME_PAUSED                    = 0xD74E21B50513F772ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t CLEAR_AREA                         = 0x15882A4EC477D569ULL; // (Vec3, f32, u64 clearFlagsMask) -> void (4 -> 0)
 inline constexpr uint64_t CLEAR_AREA_OF_PEDS                 = 0x13EF4B1E67AE2185ULL; // (Vec3, f32, b, b, i32) -> void (6 -> 0)
@@ -551,6 +569,23 @@ inline constexpr uint64_t INSTANTLY_FILL_PED_POPULATION      = 0xF06B837EB8A6338
 inline constexpr uint64_t SET_RANDOM_BOATS                   = 0xB1C924780BB2BB92ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SET_RANDOM_TRAINS                  = 0x817D5675EEA93911ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SET_CREATE_RANDOM_COPS             = 0xFDB2AC92EFD1974DULL; // (b) -> void (1 -> 0)
+
+// World chaos traffic + law response. Verified 1.0.2.1 hashes (handlers + catalog).
+// Incident setters take the id from GET_WANTED_INCIDENT_FOR_PED, never a guessed type index.
+// SET_DRIVE_TASK_MAX_CRUISE_SPEED is a no-op and is intentionally absent.
+// SET_WANTED_LEVEL_DIFFICULTY_FOR_PED clamps to [0, 1]. The default -1 lives behind RESET.
+inline constexpr uint64_t SET_DRIVER_ABILITY                 = 0xFBD03A3C4E6A0057ULL; // (Ped, f32) -> void (3 -> 0)
+inline constexpr uint64_t SET_DRIVER_AGGRESSIVENESS          = 0x35EFB1C358CE09F7ULL; // (Ped, f32) -> void (3 -> 0)
+inline constexpr uint64_t SET_DRIVE_TASK_CRUISE_SPEED        = 0x82CE26F7A3647B42ULL; // (Ped, f32) -> void (3 -> 0)
+inline constexpr uint64_t SET_DRIVE_TASK_DRIVING_STYLE       = 0x827750982531E41CULL; // (Ped, u32) -> void (3 -> 0)
+inline constexpr uint64_t GET_WANTED_INCIDENT_FOR_PED        = 0xC6083B9EAAA46238ULL; // (Ped, i32 slot, b incInactive) -> i32 (4 -> 1, -1 none)
+inline constexpr uint64_t SET_INCIDENT_DISPATCH_ENABLED      = 0x37C62CA51CFFFBFFULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_USE_DISPATCH_RESPONSE          = 0x83959D5574D7F0BEULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_WANTED_CHASE_ENABLED           = 0x21BDB85D84375015ULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_WANTED_DISPATCH_RESPONSE_FLAG  = 0xDE3A98CC00C0AD3DULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_WANTED_FORCE_MAX_RESPONSE      = 0xD83248EA117A958CULL; // (i32 incident) -> void (1 -> 0)
+inline constexpr uint64_t SET_WANTED_LEVEL_DIFFICULTY_FOR_PED = 0x6A7ECA88BD1256CEULL; // (Ped, f32 [0, 1]) -> void (3 -> 0)
+inline constexpr uint64_t RESET_WANTED_LEVEL_DIFFICULTY      = 0x7174F351F9D2EB0EULL; // (Ped) -> void (2 -> 0, restores -1)
 
 // Water (13/13 binary-verified WATER:: natives)
 inline constexpr uint64_t OVERRIDE_OCEAN_BEAUFORT_SCALE      = 0x077EC09603F21411ULL; // (i32, b) -> void (2 -> 0)
@@ -649,6 +684,13 @@ inline constexpr uint64_t GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS   = 0x4F1ED7B7E
 inline constexpr uint64_t IS_PED_IN_MELEE_COMBAT                   = 0xE152AEA6B1DF64D3ULL; // (Ped) -> b (2 -> 1)
 inline constexpr uint64_t GET_MELEE_TARGET_FOR_PED                 = 0xED6802C6E75C1611ULL; // (Ped) -> Entity (2 -> 2)
 inline constexpr uint64_t IS_PED_JUMPING                           = 0xFF5F4068312543A6ULL; // (Ped) -> b (2 -> 1)
+inline constexpr uint64_t IS_ENTITY_IN_WATER                       = 0x53BB98DC221A3EDAULL; // (Entity) -> b (2 -> 1)
+inline constexpr uint64_t SET_PED_DESIRED_HEADING                  = 0xD557018F55A58131ULL; // (Ped, f32 radians) -> void (3 -> 0)
+inline constexpr uint64_t APPLY_DAMAGE_TO_PED                      = 0x29C0E72B968EA831ULL; // (Ped, i32 dmg, i32 flags, Entity instigator, b, u32 weapon) -> void
+inline constexpr uint64_t GET_PLAYER_TARGET_ENTITY                 = 0x6637598F5199C222ULL; // (i32 player, AlignedHandle* out) -> b (2 -> 1)
+inline constexpr uint64_t CLEAR_PED_TASKS                          = 0xE9500D321E10C3EDULL; // (Ped, b, b) -> void (4 -> 0, second bool unread)
+inline constexpr uint64_t TASK_FLY_TO_COORD                        = 0x6258DFBD29303D2AULL; // (Ped, f32, Vec3, b, b) -> void (7 -> 0)
+inline constexpr uint64_t TASK_COMBAT_ANIMAL_CHARGE_PED            = 0x30660C9711C55BEBULL; // (Ped, Ped) -> void (4 -> 0)
 inline constexpr uint64_t IS_PED_IN_ANY_VEHICLE                    = 0xE2DA35F466854298ULL; // (Ped, b, b, b) -> b (5 -> 1)
 inline constexpr uint64_t IS_SCREEN_FADED_OUT                      = 0x20D007B80AB8D37FULL; // () -> b (0 -> 1)
 inline constexpr uint64_t SHAKE_GAMEPLAY_CAM                       = 0xAFADFAD6264CE4B9ULL; // (u32 shakeHash, f32 amp) -> void (2 -> 0)
@@ -792,7 +834,8 @@ public:
     [[nodiscard]] static constexpr bool keeps_memo(uint64_t native_hash) noexcept {
         return native_hash == hash::GET_ENTITY_COORDS || native_hash == hash::GET_ENTITY_HEADING ||
                native_hash == hash::GET_ENTITY_SPEED || native_hash == hash::GET_VEHICLE_ENVEFF_SCALE ||
-               native_hash == hash::IS_PED_SHOOTING || native_hash == hash::GET_ENTITY_MODEL;
+               native_hash == hash::IS_PED_SHOOTING || native_hash == hash::GET_ENTITY_MODEL ||
+               native_hash == hash::GET_FRAME_TIME || native_hash == hash::GET_FRAME_COUNT;
     }
 
     [[nodiscard]] static constexpr bool memo_read(uint64_t native_hash) noexcept {

@@ -2,14 +2,21 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <map>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace vise::luau {
 
-inline constexpr std::size_t default_max_scripts = 32u;
+// The content version of one require()d module: the hash read last poll, or nothing
+// when the module was missing/unreadable then.
+using ModuleVersion = std::optional<std::size_t>;
+using ModuleVersions = std::map<std::string, ModuleVersion>;
+
+inline constexpr std::size_t default_max_scripts = 64u;
 inline constexpr std::size_t min_max_scripts = 1u;
-inline constexpr std::size_t upper_max_scripts = 64u;
+inline constexpr std::size_t upper_max_scripts = 256u;
 
 inline constexpr std::size_t default_max_source_bytes = 256u * 1024u;
 inline constexpr std::size_t min_max_source_bytes = 4u * 1024u;
@@ -21,7 +28,7 @@ inline constexpr std::size_t upper_max_storage_bytes = 1024u * 1024u;
 
 // The memory one script's Luau VM may use (Luau's object pages, not only live
 // data). The upper bound keeps a runaway script from taking much of the game's
-// memory: with the most scripts allowed (64) it is still at most 2 GiB in all.
+// memory: with the most scripts allowed (256) it is still at most 8 GiB in all.
 inline constexpr std::size_t default_max_memory_bytes = 16u * 1024u * 1024u;
 inline constexpr std::size_t min_max_memory_bytes = 8u * 1024u * 1024u;
 inline constexpr std::size_t upper_max_memory_bytes = 32u * 1024u * 1024u;
@@ -59,5 +66,11 @@ LuauLimits load_luau_limits_for_scripts_dir(const std::filesystem::path& scripts
 // Windows reserved device names, and symlinks anywhere along the resolved path.
 std::optional<std::filesystem::path> resolve_module_path(
     const std::filesystem::path& scripts_dir, std::string_view module_name) noexcept;
+
+// Resolves a package-local module (`require("@/core")` -> `core`) strictly inside
+// `<package_root>/scripts/lib/<module_name>.luau`, with the same name and symlink rules
+// as resolve_module_path. Package roots are validated the same way as `scripts_dir`.
+std::optional<std::filesystem::path> resolve_package_module_path(
+    const std::filesystem::path& package_root, std::string_view module_name) noexcept;
 
 } // namespace vise::luau

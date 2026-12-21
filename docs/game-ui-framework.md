@@ -238,6 +238,12 @@ receives `(row, label)` once per pick; `label` is the original string or label
 hash. `on_cancel` runs on B. A pick closes the menu unless `stay_open` is true.
 `"blocked"` (A on a greyed row) is ignored by the facade.
 
+The built-in `menu` and `ask` use the game's HUD list via
+`list_menu_helpers`. Custom row text colour and menu or row text scale are
+unsupported on 1.0.2.1. The game supplies the greyed style for
+`enabled = false`; inline RAGE tokens and Scaleform HTML colour/size markup
+are unverified in this list. See [the game's list menu](luau-cookbook.md#7-the-games-list-menu).
+
 `ask` adds a hint (default 8 seconds) above the menu:
 
 ```luau
@@ -310,10 +316,11 @@ GameUI.phone.remove(kind, id) -> boolean, err?
 `kind` for `remove` is `"app"`, `"contact"`, `"reminder"`, `"message"`,
 `"post"` or `"picture"`. Option shapes are in the provider contract below.
 
-With 15 stock tiles in a 16-slot grid, move focus away from the custom
-tile and back to cycle through up to 32 apps. Accept launches the shown app
-through its existing `on_open` callback. With two or more free slots the
-existing Next Page tile handles overflow.
+Apps that don't fit in the home grid's free slots go on pages of up to 16 (one
+fewer for each stock app the game shows greyed out), up to 32 apps. Down on
+the bottom row shows the next page and Up on the top row the one before (arrow
+keys, a controller's D-pad or left stick), landing in the same column. Accept
+launches an app through its existing `on_open` callback.
 
 For a companion device, use `vise.gameui.phone.home_apps()`, `unlocked_apps()`,
 `selected_app()` and `home_status()` on a script tick. Use `open_app(id_or_name)`

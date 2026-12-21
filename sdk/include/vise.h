@@ -288,9 +288,9 @@ typedef struct vise_pause_command_v1 {
 } vise_pause_command_v1;
 
 /* Invoked when the player selects (Accept / A) this custom pause menu entry.
- * Return non-zero if the plugin handled the selection (suppressing VISE's
- * default page and the game's cloned Settings action), or 0 to pass through
- * to VISE and the game as usual. */
+ * Return non-zero if the plugin handled the selection. The joined fork always
+ * consumes explicitly ordered native entries, including a zero return; default
+ * entries pass a zero return through to the game. */
 typedef int32_t (VISE_CALL *vise_pause_select_fn)(
     void *user,
     vise_handle_t entry);
@@ -311,7 +311,7 @@ typedef int32_t (VISE_CALL *vise_pause_command_fn)(
 typedef enum vise_pause_icon_kind {
     VISE_PAUSE_ICON_DEFAULT = 0, /* Clone Settings (stock child 5). */
     VISE_PAUSE_ICON_NONE = 1,    /* NOT_SUPPORTED: no verified hide operation. */
-    VISE_PAUSE_ICON_STOCK = 2,   /* Clone stock child icon_index (0..5). */
+    VISE_PAUSE_ICON_STOCK = 2,   /* Clone stock child icon_index (0..5), or 6 for stock Quit icon. */
     VISE_PAUSE_ICON_KEY = 3,     /* NOT_SUPPORTED: reserved texture key. */
     VISE_PAUSE_ICON_QUIT_TEXTURE = 8 /* Fork extension: stock Quit texture, not a stock row. */
 } vise_pause_icon_kind_t;

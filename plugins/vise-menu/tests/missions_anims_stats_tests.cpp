@@ -190,7 +190,7 @@ void test_story_flow_layout() {
 
         // Place a large unused thread_local buffer so the test binary's static PE TLS
         // block (gs:[0x58][0]) safely covers offset +0x1478 without touching CRT TLS.
-        static thread_local alignas(16) uint8_t g_story_tls_pad[0x4000]{};
+        alignas(16) static thread_local uint8_t g_story_tls_pad[0x4000]{};
         volatile uint8_t touch_tls = g_story_tls_pad[0];
         (void)touch_tls;
         const auto tls_slots = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));
@@ -1253,17 +1253,18 @@ void test_protagonist_core_stats_clamping() {
     CHECK(sanitize_stamina_recharge_mult(0.1f) == kMinStaminaRechargeMult);
     CHECK(sanitize_stamina_recharge_mult(42.0f) == kMaxStaminaRechargeMult);
 
-    CHECK(sanitize_attribute_rank(-3) == 0);
-    CHECK(sanitize_attribute_rank(7) == 7);
-    CHECK(sanitize_attribute_rank(99) == 10);
+    CHECK(vise_menu::attributes::clamp_rank(14, -3) == 0);
+    CHECK(vise_menu::attributes::clamp_rank(29, 70) == 70);
+    CHECK(vise_menu::attributes::clamp_rank(30, 9999) == 1000);
 
     CHECK(sanitize_focus_meter(nan_f) == 0.0f);
     CHECK(sanitize_focus_meter(-10.0f) == 0.0f);
     CHECK(sanitize_focus_meter(150.0f) == 100.0f);
 
     CHECK(kCoreAttributes.size() == 4u);
+    constexpr std::array<int32_t, 4> expected_indices = {30, 31, 29, 14};
     for (std::size_t i = 0u; i < kCoreAttributes.size(); ++i) {
-        CHECK(kCoreAttributes[i].index == static_cast<int32_t>(i));
+        CHECK(kCoreAttributes[i].index == expected_indices[i]);
         CHECK(kCoreAttributes[i].name != nullptr && kCoreAttributes[i].name[0] != '\0');
     }
 

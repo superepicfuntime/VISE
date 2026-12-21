@@ -120,7 +120,7 @@ int test_vicehook_p0()
         const auto by_ord = GetProcAddress(dll, MAKEINTRESOURCEA(ordinal));
         CHECK(by_name != nullptr && by_name == by_ord);
     }
-    CHECK(getHookVersion() == 0x001100u);
+    CHECK(getHookVersion() == 0x001400u);
 
     // 2. Verify vh_pad_kind_observe state transitions.
     {
@@ -222,6 +222,8 @@ int test_vicehook_p0()
         CHECK(vh_keyboard_raw_message(0x104u, true) == 0x105u);
         CHECK(vh_keyboard_raw_message(0x101u, true) == 0x101u);
         CHECK(vh_keyboard_raw_message(0x100u, false) == 0x100u);
+        CHECK(vh_keyboard_raw_stride(25u) == 32u);
+        CHECK(vh_keyboard_raw_stride(40u) == 40u);
         CHECK(vh_keyboard_raw_flags(0u, true) == 1u);
         CHECK(vh_keyboard_raw_flags(0x4u, true) == 0x5u);
         CHECK(vh_keyboard_raw_flags(0u, false) == 0u);

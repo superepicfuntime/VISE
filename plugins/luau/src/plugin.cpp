@@ -2,6 +2,7 @@
 #include <vise_story.hpp>
 #include <vise/clothing_inventory.hpp>
 #include <vise/item_catalog.hpp>
+#include <vise/weapon_register.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/subtitle.hpp>
@@ -18,9 +19,13 @@
 #include "input_pad.hpp"
 #include "luau_config.hpp"
 #include "native_marshal.hpp"
+#include "engine_audio.hpp"
 #include "opus_audio.hpp"
+#include "package_watch.hpp"
 #include "spatial_audio.hpp"
 #include "storage.hpp"
+
+#include <vise/mod_package.hpp>
 
 #include <lua.h>
 #include <luacode.h>
@@ -49,6 +54,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -67,6 +73,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <pthread.h>
+#include <sys/stat.h>
 #endif
 
 namespace {
@@ -307,6 +314,13 @@ constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
 {
     return api && api->ctx && api->size >= sizeof(vise_item_catalog_api_v1) &&
            api->version == VISE_ITEM_CATALOG_API_VERSION && api->register_item &&
+           api->is_registered && api->registered_count && api->list_registered && api->is_available;
+}
+
+[[nodiscard]] bool weapon_api_usable(const vise_weapon_api_v1* api) noexcept
+{
+    return api && api->ctx && api->size >= sizeof(vise_weapon_api_v1) &&
+           api->version == VISE_WEAPON_API_VERSION && api->register_weapon &&
            api->is_registered && api->registered_count && api->list_registered && api->is_available;
 }
 
@@ -1651,15 +1665,77 @@ private:
 // Fingerprint the bytes actually compiled. A same-size edit inside the file clock's
 // two-second window still counts. A settled file reuses its hash and is not opened.
 // A missing or unreadable dependency can later become usable.
-using ModuleVersion = std::optional<std::size_t>;
-using ModuleVersions = std::map<std::string, ModuleVersion>;
+using vise::luau::ModuleVersion;
+using vise::luau::ModuleVersions;
+using vise::luau::flat_shadow_key;
 constexpr std::size_t max_watched_modules_per_script = 64;
+// The game's picture dictionary rejects names over this many bytes (game_ui text_max).
+constexpr std::size_t max_picture_name_bytes = 255u;
+
+// Module names are compared as file identities: case-insensitive only where the
+// filesystem is (Windows), exact on case-sensitive filesystems.
+bool same_module_identity(std::string_view lhs, std::string_view rhs) noexcept
+{
+#ifdef _WIN32
+    if (lhs.size() != rhs.size())
+        return false;
+    for (std::size_t i = 0u; i < lhs.size(); ++i) {
+        auto fold = [](char ch) {
+            return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+        };
+        if (fold(lhs[i]) != fold(rhs[i]))
+            return false;
+    }
+    return true;
+#else
+    return lhs == rhs;
+#endif
+}
+
+const char* read_module_file(const std::filesystem::path& path, std::size_t limit,
+                             std::string& source)
+{
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        return "require() could not open module";
+    source.clear();
+    char block[8192];
+    do {
+        file.read(block, sizeof(block));
+        if (file.bad() || (file.fail() && !file.eof()))
+            return "require() failed to read module";
+        const auto count = static_cast<std::size_t>(file.gcount());
+        if (count > limit - source.size())
+            return "require() module exceeds source size limit";
+        source.append(block, count);
+    } while (!file.eof());
+    return nullptr;
+}
+
+// Size and write time as one attribute read returns them, for a file already resolved.
+struct ModuleQuickStamp {
+    std::uint64_t size = 0;
+    std::int64_t modified = 0;
+    bool operator==(const ModuleQuickStamp&) const = default;
+};
 
 struct ModuleFingerprint {
     std::uintmax_t file_size = 0;
     std::filesystem::file_time_type last_write_time{};
     ModuleVersion version;
+    // Where the module resolved and its attributes then. A settled module whose
+    // attributes still match is not resolved again: resolving checks every folder on
+    // the way for links, which cost about 0.3 ms a module on Windows, and a script
+    // with 64 modules paid that on every 250 ms poll.
+    std::filesystem::path path;
+    std::optional<ModuleQuickStamp> quick;
+    // The folders from the scripts folder down to the module's: the full resolve
+    // rejects a link or reparse point on any of them, so the quick path checks them too.
+    std::vector<std::filesystem::path> folders;
 };
+
+// Folder checks already made this poll: every module of a mod shares the same few.
+using ModuleFolderChecks = std::map<std::filesystem::path, bool>;
 
 using ModuleFingerprintCache = std::map<std::string, ModuleFingerprint>;
 
@@ -1671,6 +1747,96 @@ struct ModuleStamp {
 ModuleVersion hash_module_source(const std::string& source)
 {
     return std::hash<std::string>{}(source);
+}
+
+// One attribute read without opening the file. None for a link, a reparse point, a
+// folder or a file that is gone: those take the full resolve.
+std::optional<ModuleQuickStamp> module_quick_stamp(const std::filesystem::path& file) noexcept
+{
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &data))
+        return std::nullopt;
+    if ((data.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+        return std::nullopt;
+    ModuleQuickStamp stamp;
+    stamp.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    stamp.modified = static_cast<std::int64_t>(
+        (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+        data.ftLastWriteTime.dwLowDateTime);
+    return stamp;
+#else
+    struct stat info{};
+    if (::lstat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+        return std::nullopt;
+    ModuleQuickStamp stamp;
+    stamp.size = static_cast<std::uint64_t>(info.st_size);
+#if defined(__APPLE__)
+    stamp.modified = static_cast<std::int64_t>(info.st_mtimespec.tv_sec) * 1000000000 +
+                     info.st_mtimespec.tv_nsec;
+#else
+    stamp.modified = static_cast<std::int64_t>(info.st_mtim.tv_sec) * 1000000000 +
+                     info.st_mtim.tv_nsec;
+#endif
+    return stamp;
+#endif
+}
+
+// A plain folder: no link, no reparse point. One attribute read, without opening it.
+bool module_folder_plain(const std::filesystem::path& folder) noexcept
+{
+#ifdef _WIN32
+    const DWORD attributes = GetFileAttributesW(folder.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+           (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+#else
+    struct stat info{};
+    return ::lstat(folder.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
+bool module_folders_plain(const std::vector<std::filesystem::path>& folders,
+                          ModuleFolderChecks* checks) noexcept
+{
+    try {
+        for (const auto& folder : folders) {
+            if (checks) {
+                const auto [it, inserted] = checks->try_emplace(folder, false);
+                if (inserted)
+                    it->second = module_folder_plain(folder);
+                if (!it->second)
+                    return false;
+            } else if (!module_folder_plain(folder)) {
+                return false;
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// The folders from `directory` down to `file`'s, or none when `file` is not under it
+// (the quick path is then never used for that module).
+std::vector<std::filesystem::path> module_folders(const std::filesystem::path& directory,
+                                                  const std::filesystem::path& file)
+{
+    auto trimmed = [](std::filesystem::path path) {
+        path = path.lexically_normal();
+        if (!path.has_filename() && path.has_relative_path())
+            path = path.parent_path();
+        return path;
+    };
+    const auto root = trimmed(directory);
+    std::vector<std::filesystem::path> folders;
+    for (auto folder = file.parent_path(); folders.size() < 64u; folder = folder.parent_path()) {
+        folders.push_back(folder);
+        if (trimmed(folder) == root)
+            return folders;
+        if (folder == folder.parent_path())
+            break;
+    }
+    return {};
 }
 
 // Size and mtime without opening the file. Symlinks are not modules.
@@ -1693,13 +1859,26 @@ std::optional<ModuleStamp> module_stamp(const std::filesystem::path& file)
     return stamp;
 }
 
-void store_module_fingerprint(ModuleFingerprintCache& cache, const std::string& key,
-                              const ModuleStamp& stamp, const std::string& source)
+void store_module_fingerprint(ModuleFingerprintCache& cache, const std::filesystem::path& directory,
+                              const std::string& key, const std::filesystem::path& path,
+                              const ModuleStamp& stamp, const std::string& source,
+                              std::optional<ModuleQuickStamp> quick)
 {
     ModuleFingerprint fresh;
     fresh.file_size = stamp.file_size;
     fresh.last_write_time = stamp.last_write_time;
     fresh.version = hash_module_source(source);
+    fresh.path = path;
+    // `quick` must have been read before the full stamp and the source: a write after
+    // it then leaves the file's attributes different from `quick`, and the next poll
+    // takes the full path. Read after the source, it could match newer bytes than the
+    // version kept here, and that edit would never be seen.
+    fresh.quick = quick;
+    if (fresh.quick) {
+        fresh.folders = module_folders(directory, path);
+        if (fresh.folders.empty())
+            fresh.quick.reset();
+    }
     cache.insert_or_assign(key, std::move(fresh));
 }
 
@@ -1709,13 +1888,26 @@ const char* read_module(const std::filesystem::path& directory, std::string_view
 // Hash of a require() module. Settled files reuse the cached hash and are not opened.
 ModuleVersion module_version_cached(const std::filesystem::path& directory, const std::string& key,
                                     std::size_t limit, std::string& source, bool force_reload,
-                                    ModuleFingerprintCache& cache)
+                                    ModuleFingerprintCache& cache,
+                                    ModuleFolderChecks* folder_checks = nullptr)
 {
+    if (!force_reload) {
+        const auto found = cache.find(key);
+        if (found != cache.end() && found->second.version.has_value() && found->second.quick &&
+            !vise::luau::metadata_within_grace(found->second.last_write_time)) {
+            const auto quick = module_quick_stamp(found->second.path);
+            if (quick && *quick == *found->second.quick &&
+                module_folders_plain(found->second.folders, folder_checks))
+                return found->second.version;
+        }
+    }
     const auto path = vise::luau::resolve_module_path(directory, key);
     if (!path) {
         cache.erase(key);
         return std::nullopt;
     }
+    // Before the full stamp and the read (see store_module_fingerprint).
+    const auto quick = module_quick_stamp(*path);
     const auto stamp = module_stamp(*path);
     if (!stamp) {
         cache.erase(key);
@@ -1727,6 +1919,16 @@ ModuleVersion module_version_cached(const std::filesystem::path& directory, cons
             found->second.last_write_time == stamp->last_write_time &&
             found->second.version.has_value() &&
             !vise::luau::metadata_within_grace(stamp->last_write_time)) {
+            // The kept version matches this full stamp, read after `quick`: from now on
+            // the quick path may stand in for the resolve.
+            if (quick && (found->second.path != *path || found->second.quick != quick)) {
+                auto folders = module_folders(directory, *path);
+                if (!folders.empty()) {
+                    found->second.path = *path;
+                    found->second.quick = quick;
+                    found->second.folders = std::move(folders);
+                }
+            }
             return found->second.version;
         }
     }
@@ -1734,7 +1936,7 @@ ModuleVersion module_version_cached(const std::filesystem::path& directory, cons
         cache.erase(key);
         return std::nullopt;
     }
-    store_module_fingerprint(cache, key, *stamp, source);
+    store_module_fingerprint(cache, directory, key, *path, *stamp, source, quick);
     return hash_module_source(source);
 }
 
@@ -1751,7 +1953,9 @@ void remember_module_version(ModuleFingerprintCache& cache, const std::filesyste
         cache.erase(key);
         return;
     }
-    store_module_fingerprint(cache, key, *stamp, source);
+    // The source was read before this stamp, so no quick stamp: the next poll's full
+    // check adds one once the stamp is confirmed.
+    store_module_fingerprint(cache, directory, key, *path, *stamp, source, std::nullopt);
 }
 
 const char* read_module(const std::filesystem::path& directory, std::string_view name,
@@ -1768,21 +1972,7 @@ const char* read_module(const std::filesystem::path& directory, std::string_view
         const auto key_utf8 = (canonical_ec ? *path : canonical).generic_u8string();
         file_key->assign(key_utf8.begin(), key_utf8.end());
     }
-    std::ifstream file(*path, std::ios::binary);
-    if (!file)
-        return "require() could not open module";
-    source.clear();
-    char block[8192];
-    do {
-        file.read(block, sizeof(block));
-        if (file.bad() || (file.fail() && !file.eof()))
-            return "require() failed to read module";
-        const auto count = static_cast<std::size_t>(file.gcount());
-        if (count > limit - source.size())
-            return "require() module exceeds source size limit";
-        source.append(block, count);
-    } while (!file.eof());
-    return nullptr;
+    return read_module_file(*path, limit, source);
 }
 
 // All VMs in a runtime share one mailbox. A script replaces only its own
@@ -1894,10 +2084,12 @@ public:
            bool storage_path_rejected = false,
            std::size_t max_storage_bytes = vise::luau::default_max_storage_bytes,
            bool enable_require = false,
-           std::size_t max_memory_bytes = vise::luau::default_max_memory_bytes)
+           std::size_t max_memory_bytes = vise::luau::default_max_memory_bytes,
+           std::optional<vise::luau::PackageInfo> package = std::nullopt)
         : host_(host), runtime_(runtime_owner), menus_(menus), ui_bridge_slot_(ui_bridge_slot),
           event_bus_(event_bus), storage_path_rejected_(storage_path_rejected),
           enable_require_(enable_require), memory_budget_(max_memory_bytes),
+          package_(std::move(package)),
           vm_(lua_newstate(allocate, this))
     {
         menu_handlers_.fill(LUA_NOREF);
@@ -1956,6 +2148,13 @@ public:
     }
     void activate();
     void tick(double dt);
+    // O(1). False when this script has no on_tick and no other per-tick work.
+    bool needs_tick() const noexcept
+    {
+        return handler_count_ != 0u || input_watch_count_ != 0 || pad_watched_ || dropped_logs_ != 0u ||
+               !timers_.empty() || !gameui_setting_rows_.empty() || !anim_resources_.pending.empty() ||
+               !engine_audio_.binds.empty() || used_ >= (memory_budget_ * 7u) / 8u;
+    }
     void report_dropped_logs() noexcept;
     void unload(UnloadReason reason);
     // On a reload: calls this version's vise.hot.keep function and copies what it returns.
@@ -2019,6 +2218,18 @@ public:
     void publish_init_logs() const noexcept;
     bool is_loading() const noexcept { return loading_; }
     const Runtime* owner_runtime() const noexcept { return runtime_; }
+    const vise::luau::PackageInfo* package() const noexcept
+    {
+        return package_ ? &*package_ : nullptr;
+    }
+    // "@/<relative>" inside a package script -> the real file inside the package.
+    // Returns nothing for flat scripts, non-package paths, and escapes.
+    std::optional<std::filesystem::path> package_asset(std::string_view path) const
+    {
+        if (!package_ || !path.starts_with("@/"))
+            return std::nullopt;
+        return vise::luau::resolve_package_asset(*package_, path.substr(2u));
+    }
     std::string_view display_name() const noexcept
     {
         if (!chunk_.empty() && chunk_.front() == '@')
@@ -2191,6 +2402,12 @@ private:
     static int item_is_registered(lua_State*);
     static int item_list_registered(lua_State*);
     static const vise_item_catalog_api_v1* item_api(lua_State* vm);
+    static int weapon_can_register(lua_State*);
+    static int weapon_register(lua_State*);
+    static int weapon_is_registered(lua_State*);
+    static int weapon_registered_count(lua_State*);
+    static int weapon_list_registered(lua_State*);
+    static const vise_weapon_api_v1* registered_weapon_api(lua_State* vm);
     static int vehicle_addons_list(lua_State*);
     static int vehicle_addons_has(lua_State*);
     static std::vector<vise::luau::VehicleAddon> vehicle_addons_for(lua_State* vm);
@@ -2264,6 +2481,10 @@ private:
     static int ui_push_clip_rect(lua_State*);
     static int ui_pop_clip_rect(lua_State*);
     static int ui_draw_rect_outline(lua_State*);
+    static int ui_draw_game_atlas(lua_State*);
+    static int ui_draw_rect_gradient(lua_State*);
+    static int ui_draw_text_px(lua_State*);
+    static int ui_measure_text_px(lua_State*);
     static int gameui_available(lua_State*);
     static int gameui_generation(lua_State*);
     static int gameui_status(lua_State*);
@@ -2374,6 +2595,12 @@ private:
     static int audio_stop(lua_State*);
     static int audio_playing(lua_State*);
     static int audio_listener(lua_State*);
+    static int audio_bank_register(lua_State*);
+    static int audio_bank_loaded(lua_State*);
+    static int audio_bank_unregister(lua_State*);
+    static int audio_engine_bind(lua_State*);
+    static int audio_engine_unbind(lua_State*);
+    static std::optional<std::filesystem::path> resolve_audio_path(const Script& self, std::string_view raw_path);
     static std::optional<std::filesystem::path> audio_file(lua_State* vm, const char* api);
     static int prepare_thread(lua_State*);
     static int call_event_trampoline(lua_State*);
@@ -2414,6 +2641,7 @@ private:
     bool storage_path_rejected_ = false;
     bool enable_require_ = false;
     std::size_t memory_budget_ = vise::luau::default_max_memory_bytes; // set before vm_ allocates
+    std::optional<vise::luau::PackageInfo> package_;
     std::size_t used_ = 0;
     bool allocation_denied_ = false;
     int gc_goal_ = gc_goal_default;      // the goal keep_heap_room last gave Luau
@@ -2464,6 +2692,7 @@ private:
     bool loading_ = true;
     std::string chunk_; // "@<file>.luau" for a watched script.
     std::array<uint8_t, 256> input_watched_{};
+    uint16_t input_watch_count_ = 0;
     std::array<uint8_t, 256> input_prev_{};
     std::array<uint8_t, 256> input_curr_{};
     bool pad_watched_ = false;
@@ -2560,6 +2789,7 @@ private:
     std::map<std::string, int> module_file_cache_;    // by the module file (see read_module)
     std::vector<std::string> module_loading_stack_;   // module files being loaded
     std::string last_error_;
+    vise::luau::EngineAudioScriptState engine_audio_;
     std::vector<std::string>* dev_eval_prints_ = nullptr;
     std::size_t dev_eval_print_bytes_ = 0u;
 };
@@ -3201,7 +3431,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "vehicle_addons");
 
-    lua_createtable(vm, 0, 5);
+    lua_createtable(vm, 0, 10);
     lua_pushcfunction(vm, weapon_is_available, "vise.weapon.is_available");
     lua_setfield(vm, -2, "is_available");
     lua_pushcfunction(vm, weapon_catalog, "vise.weapon.catalog");
@@ -3212,6 +3442,16 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "ammo_catalog");
     lua_pushcfunction(vm, weapon_default_ammo, "vise.weapon.default_ammo");
     lua_setfield(vm, -2, "default_ammo");
+    lua_pushcfunction(vm, weapon_can_register, "vise.weapon.can_register");
+    lua_setfield(vm, -2, "can_register");
+    lua_pushcfunction(vm, weapon_register, "vise.weapon.register");
+    lua_setfield(vm, -2, "register");
+    lua_pushcfunction(vm, weapon_is_registered, "vise.weapon.is_registered");
+    lua_setfield(vm, -2, "is_registered");
+    lua_pushcfunction(vm, weapon_registered_count, "vise.weapon.registered_count");
+    lua_setfield(vm, -2, "registered_count");
+    lua_pushcfunction(vm, weapon_list_registered, "vise.weapon.list_registered");
+    lua_setfield(vm, -2, "list_registered");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "weapon");
 
@@ -3297,7 +3537,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "storage");
 
-    lua_createtable(vm, 0, 6);
+    lua_createtable(vm, 0, 11);
     lua_pushcfunction(vm, audio_play, "vise.audio.play");
     lua_setfield(vm, -2, "play");
     lua_pushcfunction(vm, audio_play_at, "vise.audio.play_at");
@@ -3310,6 +3550,16 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "playing");
     lua_pushcfunction(vm, audio_listener, "vise.audio.listener");
     lua_setfield(vm, -2, "listener");
+    lua_pushcfunction(vm, audio_bank_register, "vise.audio.bank_register");
+    lua_setfield(vm, -2, "bank_register");
+    lua_pushcfunction(vm, audio_bank_loaded, "vise.audio.bank_loaded");
+    lua_setfield(vm, -2, "bank_loaded");
+    lua_pushcfunction(vm, audio_bank_unregister, "vise.audio.bank_unregister");
+    lua_setfield(vm, -2, "bank_unregister");
+    lua_pushcfunction(vm, audio_engine_bind, "vise.audio.engine_bind");
+    lua_setfield(vm, -2, "engine_bind");
+    lua_pushcfunction(vm, audio_engine_unbind, "vise.audio.engine_unbind");
+    lua_setfield(vm, -2, "engine_unbind");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "audio");
 
@@ -3321,7 +3571,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "menu");
 
-    lua_createtable(vm, 0, 29);
+    lua_createtable(vm, 0, 33);
     lua_pushcfunction(vm, ui_available, "vise.ui.available");
     lua_setfield(vm, -2, "available");
     lua_pushcfunction(vm, ui_on_menu, "vise.ui.on_menu");
@@ -3380,6 +3630,14 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "pop_clip_rect");
     lua_pushcfunction(vm, ui_draw_rect_outline, "vise.ui.draw_rect_outline");
     lua_setfield(vm, -2, "draw_rect_outline");
+    lua_pushcfunction(vm, ui_draw_game_atlas, "vise.ui.draw_game_atlas");
+    lua_setfield(vm, -2, "draw_game_atlas");
+    lua_pushcfunction(vm, ui_draw_rect_gradient, "vise.ui.draw_rect_gradient");
+    lua_setfield(vm, -2, "draw_rect_gradient");
+    lua_pushcfunction(vm, ui_draw_text_px, "vise.ui.draw_text_px");
+    lua_setfield(vm, -2, "draw_text_px");
+    lua_pushcfunction(vm, ui_measure_text_px, "vise.ui.measure_text_px");
+    lua_setfield(vm, -2, "measure_text_px");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "ui");
 
@@ -3605,6 +3863,21 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "spawn");
 
+    // A package's identity is fixed for the life of every version of its entry:
+    // reading it from the manifest is the script's only view of the folder.
+    if (const auto* package = script(vm).package()) {
+        lua_createtable(vm, 0, 4);
+        const auto field = [vm](const char* name, const std::string& value) {
+            lua_pushlstring(vm, value.data(), value.size());
+            lua_setfield(vm, -2, name);
+        };
+        field("id", package->id);
+        field("name", package->name);
+        field("version", package->version);
+        field("entry", package->entry);
+        lua_setreadonly(vm, -1, true);
+        lua_setfield(vm, -2, "mod");
+    }
     lua_setreadonly(vm, -1, true);
     lua_setglobal(vm, "vise");
     if (script(vm).enable_require_) {
@@ -5723,6 +5996,8 @@ int Script::input_just_pressed(lua_State* vm)
     const auto idx = static_cast<std::size_t>(vk);
     if (self.input_watched_[idx] == 0u) {
         self.input_watched_[idx] = 1u;
+        if (self.input_watch_count_ < 256)
+            ++self.input_watch_count_;
         self.input_prev_[idx] = 0u;
         self.input_curr_[idx] = vise::luau::is_virtual_key_down_foreground(vk) ? 1u : 0u;
     }
@@ -6704,13 +6979,28 @@ int Script::ui_draw_line(lua_State* vm)
 
 int Script::ui_draw_image(lua_State* vm)
 {
-    const auto& bridge = script(vm).require_ui_bridge(vm, "draw_image");
+    auto& self = script(vm);
+    const auto& bridge = self.require_ui_bridge(vm, "draw_image");
     std::size_t length = 0;
     const char* path = luaL_checklstring(vm, 1, &length);
     if (length == 0 || length > 1024)
         luaL_errorL(vm, "draw_image path must be 1 to 1024 bytes");
     if (std::memchr(path, '\0', length) != nullptr)
         luaL_errorL(vm, "draw_image path must not contain NUL bytes");
+    const std::string_view path_view(path, length);
+    std::string resolved_path;
+    if (self.package() && path_view.starts_with("@/")) {
+        const auto asset = self.package_asset(path_view);
+        if (!asset) {
+            // A package path that leaves the package draws nothing; the
+            // declared Boolean result still tells the caller so.
+            lua_pushboolean(vm, 0);
+            return 1;
+        }
+        const std::u8string utf8 = asset->u8string();
+        resolved_path.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+        path = resolved_path.c_str();
+    }
     const float x = check_finite_float(vm, 2, "draw_image x must be finite");
     const float y = check_finite_float(vm, 3, "draw_image y must be finite");
     const float w = check_finite_float(vm, 4, "draw_image w must be finite");
@@ -7104,6 +7394,7 @@ void Script::unload(UnloadReason reason)
     release_pose_overrides();
     release_shop_entries();
     stop_script_audio();
+    vise::luau::engine_audio_release(this, host_, engine_audio_);
     vise::luau::spatial_stop_all(this);
 }
 
@@ -7149,6 +7440,7 @@ void Script::tick(double dt)
     pump_gameui_settings();
     for (std::size_t i = 0; i < handler_count_; ++i)
         step(handlers_[i], elapsed);
+    vise::luau::engine_audio_tick(this, host_, engine_audio_);
     const auto perf_end = std::chrono::steady_clock::now();
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(perf_end - perf_start).count();
@@ -7422,11 +7714,12 @@ struct Runtime {
         try {
             if (directory) {
                 poll_directory(dt);
+                poll_packages(dt);
             } else if (pending) {
                 auto source = std::move(*pending);
                 pending.reset();
                 if (replace(active, source, "=offline Luau", &queued_storage, std::nullopt, false,
-                            nullptr, &queued_last_error)) {
+                            nullptr, std::nullopt, &queued_last_error)) {
                     queued_source = std::move(source);
                     queued_last_error.clear();
                 }
@@ -7437,10 +7730,10 @@ struct Runtime {
         } catch (const std::filesystem::filesystem_error&) {
             host.log(VISE_LOG_ERROR, "Luau directory scan failed");
         }
-        if (active)
+        if (active && active->needs_tick())
             active->tick(dt);
         for (auto& entry : watched) {
-            if (entry.second.active)
+            if (entry.second.active && entry.second.active->needs_tick())
                 entry.second.active->tick(dt);
         }
         process_dev_evals_locked();
@@ -7476,13 +7769,14 @@ struct Runtime {
     bool replace(std::unique_ptr<Script>& script, const std::string& source, const char* chunk,
                  vise::luau::ScriptStorage* shared_storage,
                  std::optional<std::filesystem::path> owned_storage_path,
-                 bool storage_path_rejected, ModuleVersions* rejected_modules = nullptr,
+                 bool storage_path_rejected, ModuleVersions* candidate_modules = nullptr,
+                 std::optional<vise::luau::PackageInfo> package = std::nullopt,
                  std::string* out_error = nullptr)
     {
         auto candidate = std::make_unique<Script>(
             host, this, menus, &ui_bridge, &event_bus, shared_storage, std::move(owned_storage_path),
             storage_path_rejected, limits.max_storage_bytes, directory.has_value(),
-            limits.max_memory_bytes);
+            limits.max_memory_bytes, std::move(package));
         // Ask the running version for its state first: the candidate's top level may take it.
         if (script)
             candidate->set_hot_state(script->capture_hot_state());
@@ -7504,14 +7798,20 @@ struct Runtime {
         const bool loaded = candidate->load(source, chunk);
         candidate->set_hot_state(nullptr);
         if (!loaded) {
-            if (rejected_modules)
-                *rejected_modules = std::move(candidate->dependencies);
+            // CandidateRollbackGuard restores the running VM's rows, styles and
+            // sprites on return and during stack unwinding if the copy below throws.
+            if (candidate_modules)
+                *candidate_modules = candidate->dependencies;
             if (out_error) {
                 *out_error = candidate->last_error().empty() ? "Luau reload rejected"
                                                              : candidate->last_error();
             }
             return false;
         }
+        // Prepare the dependency snapshot while rollback is still armed: an
+        // allocation failure here must still restore rows/styles/sprites.
+        if (candidate_modules)
+            *candidate_modules = candidate->dependencies;
         if (out_error)
             out_error->clear();
         rollback_guard.candidate_ptr = nullptr;
@@ -7548,32 +7848,27 @@ struct Runtime {
         }
 
         // A file over the source limit is not in `sources`. Treat it like an edit that fails
-        // to load: the version that is running keeps running. The exception is a folder at
-        // its max_scripts limit, where the kept versions give their slots to loadable files.
+        // to load: the version that is running keeps running. A kept version gives its slot
+        // only after a loadable replacement actually initializes (enforce_slot_limit).
         const auto& oversized = directory->oversized();
-        std::size_t kept_count = 0;
-        for (const auto& entry : watched) {
-            if (entry.second.active && oversized.contains(entry.first))
-                ++kept_count;
-        }
-        const bool keep_oversized = sources->size() + kept_count <= directory->max_scripts();
-        report_oversized(oversized, keep_oversized);
-
         for (auto& entry : watched) {
-            if (!entry.second.active || sources->contains(entry.first))
+            if (entry.second.package || !entry.second.active || sources->contains(entry.first))
                 continue;
-            if (keep_oversized && oversized.contains(entry.first))
+            if (oversized.contains(entry.first))
                 continue;
             entry.second.active->unload(Script::UnloadReason::removed);
         }
         std::erase_if(watched, [&](const auto& entry) {
+            if (entry.second.package)
+                return false;
             if (sources->contains(entry.first))
                 return false;
-            return !(keep_oversized && entry.second.active && oversized.contains(entry.first));
+            return !(entry.second.active && oversized.contains(entry.first));
         });
         // Resolve shared dependencies once per poll. Keep failed candidates separate
         // so fixing a newly introduced import retries the edit without losing the live VM.
         ModuleVersions current;
+        ModuleFolderChecks folder_checks;
         std::string buffer;
         for (const auto& [name, source] : *sources) {
             auto& entry = watched[name];
@@ -7585,7 +7880,8 @@ struct Runtime {
                     if (inserted)
                         it->second = module_version_cached(directory->directory(), key,
                                                            limits.max_source_bytes, buffer,
-                                                           force_reload, module_fingerprints);
+                                                           force_reload, module_fingerprints,
+                                                           &folder_checks);
                     return it->second;
                 };
                 auto matches = [&](const ModuleVersions& dependencies) {
@@ -7622,6 +7918,20 @@ struct Runtime {
             }
             entry.pending_modules.clear();
 
+            // One flat script occupies one max_scripts slot, shared with package entries.
+            // Kept oversized versions are only retired after a replacement initializes.
+            if (!entry.active &&
+                active_script_count() - oversized_active_count() >= limits.max_scripts) {
+                if (flat_slot_reported.insert(flat_shadow_key(name)).second) {
+                    host.log(VISE_LOG_WARN,
+                             "Luau script '" + std::string(name.begin(), name.end()) +
+                                 "' not loaded: max_scripts = " +
+                                 std::to_string(limits.max_scripts) +
+                                 " is already in use by flat scripts and packages");
+                }
+                continue;
+            }
+
             std::string candidate_source = source;
             const std::string chunk = "@" + std::string(name.begin(), name.end());
             const auto stem_u8 = std::filesystem::path(name).stem().u8string();
@@ -7629,7 +7939,9 @@ struct Runtime {
             auto storage_path = vise::luau::resolve_storage_path(directory->directory(), stem);
             const bool rejected = !storage_path.has_value();
             if (replace(entry.active, source, chunk.c_str(), nullptr, std::move(storage_path),
-                        rejected, &entry.rejected_modules, &entry.last_error)) {
+                        rejected, &entry.rejected_modules, std::nullopt, &entry.last_error)) {
+                flat_slot_reported.erase(flat_shadow_key(name));
+                enforce_slot_limit();
                 entry.rejected_modules.clear();
                 entry.loaded_source = std::move(candidate_source);
                 entry.rejected_source.reset();
@@ -7648,10 +7960,20 @@ struct Runtime {
             }
             for (const auto& dep : entry.second.rejected_modules)
                 live_modules.insert(dep.first);
+            for (const auto& dep : entry.second.rejected_shared)
+                live_modules.insert(dep.first);
         }
         std::erase_if(module_fingerprints, [&](const auto& item) {
             return !live_modules.contains(item.first);
         });
+        // Blocked flat names that disappear stop being reported so a later refusal warns again.
+        std::set<std::u8string> source_keys;
+        for (const auto& [name, source] : *sources)
+            source_keys.insert(flat_shadow_key(name));
+        std::erase_if(flat_slot_reported, [&source_keys](const std::u8string& key) {
+            return !source_keys.contains(key);
+        });
+        report_oversized(oversized);
         directory->accept();
     }
 
@@ -7672,7 +7994,7 @@ struct Runtime {
                 auto source = std::move(*pending);
                 pending.reset();
                 if (replace(active, source, "=offline Luau", &queued_storage, std::nullopt, false,
-                            nullptr, &queued_last_error)) {
+                            nullptr, std::nullopt, &queued_last_error)) {
                     queued_source = std::move(source);
                     queued_last_error.clear();
                     reloaded_out = 1u;
@@ -7685,7 +8007,7 @@ struct Runtime {
             }
             if (active && !queued_source.empty()) {
                 if (replace(active, queued_source, "=offline Luau", &queued_storage, std::nullopt,
-                            false, nullptr, &queued_last_error)) {
+                            false, nullptr, std::nullopt, &queued_last_error)) {
                     queued_last_error.clear();
                     reloaded_out = 1u;
                     message_out = "reloaded 1 script";
@@ -7859,6 +8181,314 @@ struct Runtime {
         return out;
     }
 
+    // One flat script or one package entry occupies exactly one max_scripts slot.
+    std::size_t active_script_count() const noexcept
+    {
+        return active_flat_count() + active_package_count();
+    }
+
+    std::size_t active_flat_count() const noexcept
+    {
+        std::size_t count = active ? 1u : 0u;
+        for (const auto& entry : watched) {
+            if (!entry.second.package && entry.second.active)
+                ++count;
+        }
+        return count;
+    }
+
+    std::size_t active_package_count() const noexcept
+    {
+        std::size_t count = 0u;
+        for (const auto& entry : watched) {
+            if (entry.second.package && entry.second.active)
+                ++count;
+        }
+        return count;
+    }
+
+    // Active last-good versions kept past a source-limit edit. They hold a slot
+    // only until a loadable replacement actually needs it.
+    std::size_t oversized_active_count() const noexcept
+    {
+        std::size_t count = 0u;
+        for (const auto& entry : watched) {
+            if (!entry.second.active)
+                continue;
+            if (entry.second.package) {
+                if (packages && packages->oversized().contains(entry.first))
+                    ++count;
+            } else if (directory && directory->oversized().contains(entry.first)) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    bool retire_oversized_flat()
+    {
+        if (!directory)
+            return false;
+        const auto& oversized = directory->oversized();
+        for (auto it = watched.begin(); it != watched.end(); ++it) {
+            if (it->second.package || !it->second.active || !oversized.contains(it->first))
+                continue;
+            it->second.active->unload(Script::UnloadReason::removed);
+            watched.erase(it);
+            return true;
+        }
+        return false;
+    }
+
+    bool retire_oversized_package()
+    {
+        if (!packages)
+            return false;
+        const auto& oversized = packages->oversized();
+        for (auto it = watched.begin(); it != watched.end(); ++it) {
+            if (!it->second.package || !it->second.active || !oversized.contains(it->first))
+                continue;
+            it->second.active->unload(Script::UnloadReason::removed);
+            watched.erase(it);
+            return true;
+        }
+        return false;
+    }
+
+    void enforce_slot_limit()
+    {
+        while (active_script_count() > limits.max_scripts) {
+            if (!retire_oversized_flat() && !retire_oversized_package())
+                break;
+        }
+    }
+
+    void report_package_oversized(const std::set<std::u8string>& oversized)
+    {
+        std::erase_if(package_oversized_reported, [&oversized](const auto& entry) {
+            return !oversized.contains(entry.first);
+        });
+        for (const auto& key : oversized) {
+            const auto running = watched.find(key);
+            const bool has_version = running != watched.end() && running->second.active;
+            const bool kept = has_version;
+            const auto reported = package_oversized_reported.find(key);
+            const bool first_report = reported == package_oversized_reported.end();
+            if (!first_report && !(reported->second && !kept))
+                continue;
+
+            std::string line = "Luau package ";
+            if (first_report && !has_version)
+                line += "not loaded: ";
+            else if (kept)
+                line += "not reloaded: ";
+            else
+                line += "unloaded: ";
+            line.append(key.begin(), key.end());
+            line += " is over the " + std::to_string(packages->max_source_bytes()) +
+                    "-byte source limit";
+            if (kept)
+                line += "; its last working version keeps running";
+            line += " (raise max_source_bytes in vise.ini or move code into modules)";
+            host.log(VISE_LOG_WARN, line);
+            package_oversized_reported.insert_or_assign(key, kept);
+        }
+    }
+
+    void poll_packages(double dt)
+    {
+        if (!packages)
+            return;
+        const auto* snapshot = packages->poll(dt, true);
+        if (!snapshot)
+            return;
+
+        const auto& oversized = packages->oversized();
+
+        auto shared_dependencies = [](const ModuleVersions& deps) {
+            ModuleVersions shared;
+            for (const auto& [key, version] : deps) {
+                if (!std::string_view(key).starts_with("@/"))
+                    shared.emplace(key, version);
+            }
+            return shared;
+        };
+        std::string shared_buffer;
+        // Several packages may import the same shared module: cache its
+        // fingerprint for the duration of this poll only.
+        ModuleVersions shared_current;
+        ModuleFolderChecks shared_folder_checks;
+        auto shared_version = [&](const std::string& key) {
+            auto [it, inserted] = shared_current.try_emplace(key);
+            if (inserted) {
+                // Settled shared modules reuse the fingerprint. Opening every
+                // import on the 250 ms poll is a script-thread stall.
+                it->second = module_version_cached(directory->directory(), key,
+                                                   limits.max_source_bytes, shared_buffer, false,
+                                                   module_fingerprints, &shared_folder_checks);
+            }
+            return it->second;
+        };
+        auto shared_matches = [&](const ModuleVersions& deps) {
+            for (const auto& [key, version] : deps) {
+                if (shared_version(key) != version)
+                    return false;
+            }
+            return true;
+        };
+        // require() compiles the bytes it read, which can differ from the
+        // watcher's earlier read. Record the compiled version for package-local
+        // modules so a later edit is not lost; shared modules are tracked
+        // separately through the live dependency set.
+        auto compiled_module_versions = [](const ModuleVersions& watched_modules,
+                                           const ModuleVersions& dependencies) {
+            ModuleVersions merged = watched_modules;
+            for (const auto& [key, version] : dependencies) {
+                std::string_view name(key);
+                if (!name.starts_with("@/") || !version)
+                    continue;
+                const std::string local(name.substr(2u));
+                for (auto& [watched_key, watched_version] : merged) {
+                    if (!same_module_identity(watched_key, local))
+                        continue;
+                    watched_version = version;
+                    break;
+                }
+            }
+            return merged;
+        };
+
+        std::set<std::u8string> present;
+        for (const auto& item : snapshot->scripts)
+            present.insert(vise::luau::PackageWatch::identity(item.package));
+        // Slot refusals for candidates that have disappeared no longer apply.
+        std::erase_if(package_slot_reported, [&present](const std::u8string& key) {
+            return !present.contains(key);
+        });
+
+        for (auto& entry : watched) {
+            if (!entry.second.package || !entry.second.active)
+                continue;
+            if (present.contains(entry.first))
+                continue;
+            if (oversized.contains(entry.first))
+                continue;
+            entry.second.active->unload(Script::UnloadReason::removed);
+        }
+        std::erase_if(watched, [&](const auto& entry) {
+            if (!entry.second.package)
+                return false;
+            if (present.contains(entry.first))
+                return false;
+            return !(entry.second.active && oversized.contains(entry.first));
+        });
+
+        for (const auto& item : snapshot->scripts) {
+            const std::u8string key = vise::luau::PackageWatch::identity(item.package);
+            auto& entry = watched[key];
+            entry.package = item.package;
+            // The watcher defers a package whose current files fail the caps or
+            // cannot be scanned completely: keep the last working VM untouched.
+            if (snapshot->cap_rejected.contains(key)) {
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
+                continue;
+            }
+            const bool running = entry.active && entry.loaded_source == item.source;
+            const bool rejected_edit = entry.rejected_source == item.source;
+            // Shared modules can be first required from on_tick, after load, so
+            // compare the live VM's dependency set, not a load-time copy.
+            ModuleVersions live_shared;
+            if (running)
+                live_shared = shared_dependencies(entry.active->dependencies);
+            if (running && entry.loaded_modules == item.modules && shared_matches(live_shared)) {
+                entry.rejected_source.reset();
+                entry.rejected_modules.clear();
+                entry.rejected_shared.clear();
+                entry.pending_modules.clear();
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
+                continue;
+            }
+            if (rejected_edit && entry.rejected_modules == item.modules &&
+                shared_matches(entry.rejected_shared)) {
+                entry.pending_modules.clear();
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
+                continue;
+            }
+            entry.pending_modules.clear();
+
+            // A shared-module change needs the same second matching observation as
+            // a flat consumer, for both the running VM and a rejected candidate
+            // whose shared repair is being retried.
+            if (running && entry.loaded_modules == item.modules) {
+                ModuleVersions observed;
+                for (const auto& [name, version] : live_shared)
+                    observed.emplace(name, shared_version(name));
+                if (entry.pending_shared != observed) {
+                    entry.pending_shared = std::move(observed);
+                    entry.pending_rejected_shared.clear();
+                    continue;
+                }
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
+            } else if (rejected_edit && entry.rejected_modules == item.modules) {
+                ModuleVersions observed;
+                for (const auto& [name, version] : entry.rejected_shared)
+                    observed.emplace(name, shared_version(name));
+                if (entry.pending_rejected_shared != observed) {
+                    entry.pending_rejected_shared = std::move(observed);
+                    entry.pending_shared.clear();
+                    continue;
+                }
+                entry.pending_rejected_shared.clear();
+                entry.pending_shared.clear();
+            } else {
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
+            }
+
+            if (!entry.active &&
+                active_script_count() - oversized_active_count() >= limits.max_scripts) {
+                if (package_slot_reported.insert(key).second) {
+                    host.log(VISE_LOG_WARN,
+                             "Luau package '" + item.package.id + "' not loaded: max_scripts = " +
+                                 std::to_string(limits.max_scripts) +
+                                 " is already in use by flat scripts and other packages");
+                }
+                continue;
+            }
+
+            std::string chunk = "@" + item.package.id + "/" + item.package.entry;
+            auto storage_path =
+                vise::luau::resolve_storage_path(directory->directory(), item.package.id);
+            const bool rejected = !storage_path.has_value();
+            ModuleVersions candidate_modules;
+            if (replace(entry.active, item.source, chunk.c_str(), nullptr,
+                        std::move(storage_path), rejected, &candidate_modules,
+                        item.package)) {
+                package_slot_reported.erase(key);
+                enforce_slot_limit();
+                entry.loaded_source = item.source;
+                entry.loaded_modules = compiled_module_versions(item.modules, candidate_modules);
+                entry.rejected_source.reset();
+                entry.rejected_modules.clear();
+                entry.rejected_shared.clear();
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
+            } else {
+                entry.rejected_source = item.source;
+                entry.rejected_modules = compiled_module_versions(item.modules, candidate_modules);
+                entry.rejected_shared = shared_dependencies(candidate_modules);
+                entry.pending_shared.clear();
+                entry.pending_rejected_shared.clear();
+            }
+        }
+        report_package_oversized(oversized);
+        packages->accept();
+    }
+
     // Scripts that are running keep running; new files and edits wait until the folder is usable.
     void report_directory_unavailable()
     {
@@ -7890,7 +8520,7 @@ struct Runtime {
 
     // Says once per file why a script over the source limit is not (re)loaded, and once
     // more if the version kept for it has to be retired.
-    void report_oversized(const vise::luau::DirectoryWatch::Names& oversized, bool keep_oversized)
+    void report_oversized(const vise::luau::DirectoryWatch::Names& oversized)
     {
         std::erase_if(oversized_reported, [&oversized](const auto& entry) {
             return !oversized.contains(entry.first);
@@ -7898,7 +8528,7 @@ struct Runtime {
         for (const auto& name : oversized) {
             const auto running = watched.find(name);
             const bool has_version = running != watched.end() && running->second.active;
-            const bool kept = has_version && keep_oversized;
+            const bool kept = has_version;
             const auto reported = oversized_reported.find(name);
             const bool first_report = reported == oversized_reported.end();
             if (!first_report && !(reported->second && !kept))
@@ -7916,7 +8546,7 @@ struct Runtime {
                     "-byte source limit";
             if (kept)
                 line += "; its last working version keeps running";
-            else if (has_version)
+            else if (!first_report && reported->second)
                 line += " and the folder is at its max_scripts limit";
             line += " (raise max_source_bytes in vise.ini or move code into require() modules)";
             host.log(VISE_LOG_WARN, line);
@@ -7990,6 +8620,13 @@ struct Runtime {
         ModuleVersions rejected_modules;
         ModuleVersions pending_modules;
         std::string last_error;
+        // Package entries reload on any entry or scripts/lib change, so their whole
+        // module version map is the dependency set.
+        ModuleVersions loaded_modules;
+        ModuleVersions pending_shared;
+        ModuleVersions pending_rejected_shared;
+        ModuleVersions rejected_shared;
+        std::optional<vise::luau::PackageInfo> package;
         std::unique_ptr<Script> active;
     };
 
@@ -8013,6 +8650,7 @@ struct Runtime {
     std::atomic<const vise_anim_pose_api_v1*> pose_api{nullptr};
     std::atomic<const vise_shop_catalog_api_v1*> shop_api{nullptr};
     std::atomic<const vise_item_catalog_api_v1*> item_api{nullptr};
+    std::atomic<const vise_weapon_api_v1*> weapon_api{nullptr};
     std::atomic<std::uint64_t> script_thread_token{0u};
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
@@ -8035,11 +8673,15 @@ struct Runtime {
     std::optional<vise::luau::DirectoryWatch> directory;
     // require() hashes keyed by the name passed to require(). Settled modules are not opened.
     ModuleFingerprintCache module_fingerprints;
+    std::optional<vise::luau::PackageWatch> packages;
     vise::luau::LuauLimits limits;
     std::map<std::u8string, WatchedScript> watched;
+    std::set<std::u8string> package_slot_reported;
+    std::set<std::u8string> flat_slot_reported;
     // Oversized files already reported; the value is whether a running version was kept.
     std::map<std::u8string, bool> oversized_reported;
     std::shared_ptr<DevBridgeState> dev_bridge = std::make_shared<DevBridgeState>();
+    std::map<std::u8string, bool> package_oversized_reported;
 };
 
 // A file's extension in lower case, dot included.
@@ -8162,6 +8804,23 @@ bool script_font_file_ok(const Runtime* runtime, std::string_view path)
     return !ec && file_size > 0u && file_size <= 32ull * 1024ull * 1024ull;
 }
 
+// A font a package resolves itself: the resolved file still has to be a real
+// .ttf/.otf of 1 byte..32 MiB, exactly like a scripts-relative one.
+bool font_file_ok(const std::filesystem::path& target)
+{
+    const std::u8string ext_u8 = target.extension().u8string();
+    std::string ext(reinterpret_cast<const char*>(ext_u8.data()), ext_u8.size());
+    for (char& c : ext)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ext != ".ttf" && ext != ".otf")
+        return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(target, ec) || ec)
+        return false;
+    const auto file_size = std::filesystem::file_size(target, ec);
+    return !ec && file_size > 0u && file_size <= 32ull * 1024ull * 1024ull;
+}
+
 int Script::ui_load_font(lua_State* vm)
 {
     auto& self = script(vm);
@@ -8176,12 +8835,25 @@ int Script::ui_load_font(lua_State* vm)
         lua_pushnil(vm);
         return 1;
     }
+    const std::string_view path_view(path, length);
+    std::string resolved_path;
+    bool font_ok = false;
+    if (self.package() && path_view.starts_with("@/")) {
+        const auto asset = self.package_asset(path_view);
+        if (asset) {
+            const std::u8string utf8 = asset->u8string();
+            resolved_path.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+            path = resolved_path.c_str();
+            font_ok = font_file_ok(*asset);
+        }
+    } else {
+        font_ok = script_font_file_ok(self.runtime_, path_view);
+    }
     const vise_luau_ui_bridge_v1* bridge = self.bound_ui_bridge();
     if (bridge == nullptr ||
         !ui_bridge_has(*bridge, offsetof(vise_luau_ui_bridge_v1, load_font),
                        sizeof(bridge->load_font)) ||
-        bridge->load_font == nullptr ||
-        !script_font_file_ok(self.runtime_, std::string_view(path, length))) {
+        bridge->load_font == nullptr || !font_ok) {
         lua_pushnil(vm);
         return 1;
     }
@@ -8468,6 +9140,158 @@ int Script::ui_draw_rect_outline(lua_State* vm)
     return 0;
 }
 
+int Script::ui_draw_game_atlas(lua_State* vm)
+{
+    const auto& bridge = script(vm).require_ui_bridge(vm, "draw_game_atlas");
+    const float x = check_finite_float(vm, 1, "draw_game_atlas x must be finite");
+    const float y = check_finite_float(vm, 2, "draw_game_atlas y must be finite");
+    const float w = check_finite_float(vm, 3, "draw_game_atlas w must be finite");
+    const float h = check_finite_float(vm, 4, "draw_game_atlas h must be finite");
+    const float u0 = check_finite_float(vm, 5, "draw_game_atlas u0 must be finite");
+    const float v0 = check_finite_float(vm, 6, "draw_game_atlas v0 must be finite");
+    const float u1 = check_finite_float(vm, 7, "draw_game_atlas u1 must be finite");
+    const float v1 = check_finite_float(vm, 8, "draw_game_atlas v1 must be finite");
+    const float r = opt_finite_float(vm, 9, 1.0f, "draw_game_atlas r must be finite");
+    const float g = opt_finite_float(vm, 10, 1.0f, "draw_game_atlas g must be finite");
+    const float b = opt_finite_float(vm, 11, 1.0f, "draw_game_atlas b must be finite");
+    const float a = opt_finite_float(vm, 12, 1.0f, "draw_game_atlas a must be finite");
+    if (w <= 0.0f || h <= 0.0f ||
+        !ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, draw_game_atlas),
+                       sizeof(bridge.draw_game_atlas)) ||
+        bridge.draw_game_atlas == nullptr) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const int drawn = bridge.draw_game_atlas(bridge.ctx, x, y, w, h, u0, v0, u1, v1, r, g, b, a);
+    lua_pushboolean(vm, drawn != 0 ? 1 : 0);
+    return 1;
+}
+
+int32_t opt_i32_arg(lua_State* vm, int idx, int32_t fallback, const char* err_msg)
+{
+    if (lua_isnoneornil(vm, idx))
+        return fallback;
+    const double value = luaL_checknumber(vm, idx);
+    if (!std::isfinite(value) || std::trunc(value) != value || value < -2147483648.0 ||
+        value > 2147483647.0) {
+        luaL_argerror(vm, idx, err_msg);
+    }
+    return static_cast<int32_t>(value);
+}
+
+int Script::ui_draw_rect_gradient(lua_State* vm)
+{
+    const auto& bridge = script(vm).require_ui_bridge(vm, "draw_rect_gradient");
+    const float x = check_finite_float(vm, 1, "draw_rect_gradient x must be finite");
+    const float y = check_finite_float(vm, 2, "draw_rect_gradient y must be finite");
+    const float w = check_finite_float(vm, 3, "draw_rect_gradient w must be finite");
+    const float h = check_finite_float(vm, 4, "draw_rect_gradient h must be finite");
+    const float r0 = check_finite_float(vm, 5, "draw_rect_gradient r0 must be finite");
+    const float g0 = check_finite_float(vm, 6, "draw_rect_gradient g0 must be finite");
+    const float b0 = check_finite_float(vm, 7, "draw_rect_gradient b0 must be finite");
+    const float a0 = check_finite_float(vm, 8, "draw_rect_gradient a0 must be finite");
+    const float r1 = check_finite_float(vm, 9, "draw_rect_gradient r1 must be finite");
+    const float g1 = check_finite_float(vm, 10, "draw_rect_gradient g1 must be finite");
+    const float b1 = check_finite_float(vm, 11, "draw_rect_gradient b1 must be finite");
+    const float a1 = check_finite_float(vm, 12, "draw_rect_gradient a1 must be finite");
+    const int32_t direction = opt_i32_arg(vm, 13, 0, "draw_rect_gradient direction must be an integer");
+    if (w <= 0.0f || h <= 0.0f ||
+        !ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, draw_rect_gradient),
+                       sizeof(bridge.draw_rect_gradient)) ||
+        bridge.draw_rect_gradient == nullptr) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    bridge.draw_rect_gradient(bridge.ctx, x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction);
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::ui_draw_text_px(lua_State* vm)
+{
+    const auto& bridge = script(vm).require_ui_bridge(vm, "draw_text_px");
+    const float x = check_finite_float(vm, 1, "draw_text_px x must be finite");
+    const float y = check_finite_float(vm, 2, "draw_text_px y must be finite");
+    const char* text = luaL_checkstring(vm, 3);
+    const float size_px = check_finite_float(vm, 4, "draw_text_px size_px must be finite");
+    const float r = check_finite_float(vm, 5, "draw_text_px r must be finite");
+    const float g = check_finite_float(vm, 6, "draw_text_px g must be finite");
+    const float b = check_finite_float(vm, 7, "draw_text_px b must be finite");
+    const float a = check_finite_float(vm, 8, "draw_text_px a must be finite");
+    const int32_t weight = opt_i32_arg(vm, 9, 0, "draw_text_px weight must be an integer");
+    const int32_t align = opt_i32_arg(vm, 10, 0, "draw_text_px align must be an integer");
+    if (size_px <= 0.0f ||
+        !ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, draw_text_px),
+                       sizeof(bridge.draw_text_px)) ||
+        bridge.draw_text_px == nullptr) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    bridge.draw_text_px(bridge.ctx, x, y, text, size_px, weight, r, g, b, a, align);
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::ui_measure_text_px(lua_State* vm)
+{
+    const auto& bridge = script(vm).require_ui_bridge(vm, "measure_text_px");
+    const char* text = luaL_checkstring(vm, 1);
+    const float size_px = check_finite_float(vm, 2, "measure_text_px size_px must be finite");
+    const int32_t weight = opt_i32_arg(vm, 3, 0, "measure_text_px weight must be an integer");
+    float width = 0.0f;
+    float height = 0.0f;
+    if (size_px > 0.0f &&
+        ui_bridge_has(bridge, offsetof(vise_luau_ui_bridge_v1, measure_text_px),
+                      sizeof(bridge.measure_text_px)) &&
+        bridge.measure_text_px != nullptr) {
+        bridge.measure_text_px(bridge.ctx, text, size_px, weight, &width, &height);
+    }
+    lua_pushnumber(vm, static_cast<double>(width));
+    lua_pushnumber(vm, static_cast<double>(height));
+    return 2;
+}
+
+std::optional<std::filesystem::path> Script::resolve_audio_path(const Script& self, std::string_view raw_path)
+{
+    if (!self.runtime_ || !self.runtime_->directory.has_value())
+        return std::nullopt;
+
+    std::optional<std::filesystem::path> target;
+    if (self.package() && raw_path.starts_with("@/")) {
+        target = self.package_asset(raw_path);
+    } else {
+        std::filesystem::path rel_input;
+        if (!is_relative_asset_subpath(raw_path, rel_input))
+            return std::nullopt;
+        std::error_code ec;
+        const std::filesystem::path root =
+            std::filesystem::weakly_canonical(self.runtime_->directory->directory(), ec);
+        if (ec || root.empty())
+            return std::nullopt;
+        const std::filesystem::path candidate =
+            std::filesystem::weakly_canonical(root / rel_input, ec);
+        if (ec || candidate == root)
+            return std::nullopt;
+        const std::filesystem::path rel = std::filesystem::relative(candidate, root, ec);
+        if (ec || rel.empty() || rel == "." || rel.is_absolute())
+            return std::nullopt;
+        for (const auto& part : rel) {
+            if (part == "..")
+                return std::nullopt;
+        }
+        target = candidate;
+    }
+    if (!target)
+        return std::nullopt;
+    const std::string ext = lowercase_extension(*target);
+    std::error_code ec;
+    if ((ext != ".wav" && ext != ".opus") || !std::filesystem::is_regular_file(*target, ec) ||
+        ec) {
+        return std::nullopt;
+    }
+    return target;
+}
+
 // The sound file a script names: a .wav or .opus file inside its scripts
 // directory. Errors for a path that is not a string, empty, over 1024 bytes or
 // with a NUL byte; empty for any other path that is no such file.
@@ -8480,32 +9304,7 @@ std::optional<std::filesystem::path> Script::audio_file(lua_State* vm, const cha
         luaL_errorL(vm, "%s path must be 1 to 1024 bytes", api);
     if (std::memchr(path, '\0', length) != nullptr)
         luaL_errorL(vm, "%s path must not contain NUL bytes", api);
-    if (!self.runtime_ || !self.runtime_->directory.has_value())
-        return std::nullopt;
-
-    std::filesystem::path rel_input;
-    if (!is_relative_asset_subpath(std::string_view(path, length), rel_input))
-        return std::nullopt;
-    std::error_code ec;
-    const std::filesystem::path root =
-        std::filesystem::weakly_canonical(self.runtime_->directory->directory(), ec);
-    if (ec || root.empty())
-        return std::nullopt;
-    const std::filesystem::path target =
-        std::filesystem::weakly_canonical(root / rel_input, ec);
-    if (ec || target == root)
-        return std::nullopt;
-    const std::filesystem::path rel = std::filesystem::relative(target, root, ec);
-    if (ec || rel.empty() || rel == "." || rel.is_absolute())
-        return std::nullopt;
-    for (const auto& part : rel) {
-        if (part == "..")
-            return std::nullopt;
-    }
-    const std::string ext = lowercase_extension(target);
-    if ((ext != ".wav" && ext != ".opus") || !std::filesystem::is_regular_file(target, ec) || ec)
-        return std::nullopt;
-    return target;
+    return resolve_audio_path(self, std::string_view(path, length));
 }
 
 int Script::audio_play(lua_State* vm)
@@ -8605,6 +9404,234 @@ int Script::audio_listener(lua_State* vm)
     return 0;
 }
 
+namespace {
+
+uint32_t check_audio_hash_arg(lua_State* vm, int idx, const char* api, const char* field)
+{
+    const int t = lua_type(vm, idx);
+    if (t == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* text = lua_tolstring(vm, idx, &len);
+        if (text == nullptr || len == 0u || len > 256u)
+            luaL_errorL(vm, "%s %s must be 1 to 256 bytes", api, field);
+        if (std::memchr(text, '\0', len) != nullptr)
+            luaL_errorL(vm, "%s %s must not contain NUL bytes", api, field);
+        const std::string_view sv(text, len);
+        uint64_t hex = 0u;
+        if (sv.size() >= 3u && sv.size() <= 10u && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X') &&
+            vise::luau::parse_hex_u64(sv, hex) && hex >= 1u && hex <= 0xFFFFFFFFu) {
+            return static_cast<uint32_t>(hex);
+        }
+        const uint32_t hashed = compute_joaat(sv);
+        if (hashed == 0u)
+            luaL_errorL(vm, "%s %s resolved to zero hash", api, field);
+        return hashed;
+    }
+    if (t == LUA_TNUMBER) {
+        const double v = lua_tonumber(vm, idx);
+        if (!std::isfinite(v) || std::trunc(v) != v || v < 1.0 || v > 4294967295.0)
+            luaL_errorL(vm, "%s %s must be a non-zero uint32", api, field);
+        return static_cast<uint32_t>(v);
+    }
+    luaL_errorL(vm, "%s %s must be a string or uint32 number", api, field);
+}
+
+vise::NativeHandle check_engine_vehicle_arg(lua_State* vm, int idx)
+{
+    const int t = lua_type(vm, idx);
+    if (t == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* bytes = lua_tolstring(vm, idx, &len);
+        if (bytes == nullptr || len != 16u)
+            luaL_errorL(vm, "audio.engine_bind vehicle string must be a 16-byte handle");
+        vise::NativeHandle h{};
+        std::memcpy(&h.lo, bytes, sizeof(h.lo));
+        std::memcpy(&h.hi, bytes + sizeof(h.lo), sizeof(h.hi));
+        if (!h.valid())
+            luaL_errorL(vm, "audio.engine_bind vehicle handle must be non-zero");
+        return h;
+    }
+    if (t == LUA_TNUMBER) {
+        const double v = lua_tonumber(vm, idx);
+        if (!std::isfinite(v) || std::trunc(v) != v || v < 1.0 || v > 9007199254740991.0)
+            luaL_errorL(vm, "audio.engine_bind vehicle must be a positive integer or 16-byte handle");
+        return vise::NativeHandle{static_cast<uint64_t>(v), 0u};
+    }
+    luaL_errorL(vm, "audio.engine_bind vehicle must be a 16-byte handle or positive integer");
+}
+
+std::optional<std::vector<std::uint8_t>> load_decoded_audio_file(const std::filesystem::path& target)
+{
+    if (lowercase_extension(target) == ".opus") {
+        const auto file = read_sound_file(target, vise::luau::max_opus_file_bytes);
+        if (!file)
+            return std::nullopt;
+        return vise::luau::decode_ogg_opus_to_wav(*file);
+    }
+    return read_sound_file(target, vise::luau::max_spatial_wav_bytes);
+}
+
+} // namespace
+
+int Script::audio_bank_register(lua_State* vm)
+{
+    auto& self = script(vm);
+    const uint32_t hash = check_audio_hash_arg(vm, 1, "audio.bank_register", "name");
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::engine_audio_bank_register(self.host_, self.engine_audio_, hash) ? 1 : 0);
+    return 1;
+}
+
+int Script::audio_bank_loaded(lua_State* vm)
+{
+    auto& self = script(vm);
+    const uint32_t hash = check_audio_hash_arg(vm, 1, "audio.bank_loaded", "name");
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::engine_audio_bank_loaded(self.host_, hash) ? 1 : 0);
+    return 1;
+}
+
+int Script::audio_bank_unregister(lua_State* vm)
+{
+    auto& self = script(vm);
+    const uint32_t hash = check_audio_hash_arg(vm, 1, "audio.bank_unregister", "name");
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::luau::engine_audio_bank_unregister(self.host_, self.engine_audio_, hash) ? 1 : 0);
+    return 1;
+}
+
+int Script::audio_engine_bind(lua_State* vm)
+{
+    auto& self = script(vm);
+    const vise::NativeHandle vehicle = check_engine_vehicle_arg(vm, 1);
+    luaL_checktype(vm, 2, LUA_TTABLE);
+
+    vise::luau::EngineBindOptions opts{};
+    opts.reach.volume = read_sound_option(vm, 2, "volume", opts.reach.volume);
+    opts.reach.inner = read_sound_option(vm, 2, "near", opts.reach.inner);
+    opts.reach.outer = read_sound_option(vm, 2, "far", opts.reach.outer);
+    if (opts.reach.volume < 0.0 || opts.reach.volume > 4.0)
+        luaL_errorL(vm, "audio.engine_bind volume must be 0 to 4");
+    if (opts.reach.inner <= 0.0 || opts.reach.outer <= opts.reach.inner)
+        luaL_errorL(vm, "audio.engine_bind needs 0 < near < far");
+
+    lua_getfield(vm, 2, "ref_rpm");
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TNUMBER)
+            luaL_errorL(vm, "audio.engine_bind ref_rpm must be a finite positive number");
+        const double ref = lua_tonumber(vm, -1);
+        if (!std::isfinite(ref) || ref <= 0.0 || ref > 100000.0)
+            luaL_errorL(vm, "audio.engine_bind ref_rpm must be a finite positive number");
+        opts.ref_rpm_override = static_cast<float>(ref);
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 2, "throttle_control");
+    if (!lua_isnil(vm, -1))
+        opts.throttle_control = check_audio_hash_arg(vm, -1, "audio.engine_bind", "throttle_control");
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 2, "loops");
+    if (lua_type(vm, -1) != LUA_TTABLE)
+        luaL_errorL(vm, "audio.engine_bind requires opts.loops table");
+
+    const int raw_count = lua_objlen(vm, -1);
+    if (raw_count < static_cast<int>(vise::luau::min_engine_loops) ||
+        raw_count > static_cast<int>(vise::luau::max_engine_loops)) {
+        luaL_errorL(vm, "audio.engine_bind loops must contain 1 to 4 entries");
+    }
+
+    struct LoopSpec {
+        std::filesystem::path file;
+        float rpm = 0.0f;
+    };
+    std::vector<LoopSpec> specs;
+    specs.reserve(static_cast<std::size_t>(raw_count));
+    std::vector<float> rpms;
+    rpms.reserve(static_cast<std::size_t>(raw_count));
+
+    bool all_paths_resolved = true;
+    for (int i = 1; i <= raw_count; ++i) {
+        lua_rawgeti(vm, -1, i);
+        if (lua_type(vm, -1) != LUA_TTABLE)
+            luaL_errorL(vm, "audio.engine_bind loops[%d] must be a table", i);
+
+        lua_getfield(vm, -1, "path");
+        if (lua_type(vm, -1) != LUA_TSTRING)
+            luaL_errorL(vm, "audio.engine_bind loops[%d].path must be a string", i);
+        std::size_t path_len = 0u;
+        const char* path_str = lua_tolstring(vm, -1, &path_len);
+        if (path_len == 0u || path_len > 1024u || std::memchr(path_str, '\0', path_len) != nullptr)
+            luaL_errorL(vm, "audio.engine_bind loops[%d].path must be 1 to 1024 non-NUL bytes", i);
+        const std::optional<std::filesystem::path> resolved =
+            resolve_audio_path(self, std::string_view(path_str, path_len));
+        lua_pop(vm, 1);
+
+        lua_getfield(vm, -1, "rpm");
+        if (lua_type(vm, -1) != LUA_TNUMBER)
+            luaL_errorL(vm, "audio.engine_bind loops[%d].rpm must be a finite positive number", i);
+        const double rpm_val = lua_tonumber(vm, -1);
+        lua_pop(vm, 1);
+        if (!std::isfinite(rpm_val) || rpm_val <= 0.0 || rpm_val > 100000.0)
+            luaL_errorL(vm, "audio.engine_bind loops[%d].rpm must be a finite positive number", i);
+
+        const float rpm_f = static_cast<float>(rpm_val);
+        rpms.push_back(rpm_f);
+        if (resolved)
+            specs.push_back(LoopSpec{*resolved, rpm_f});
+        else
+            all_paths_resolved = false;
+
+        lua_pop(vm, 1); // loops[i]
+    }
+    lua_pop(vm, 1); // opts.loops
+
+    if (!vise::luau::validate_engine_bands(rpms))
+        luaL_errorL(vm, "audio.engine_bind loops must have strictly ascending positive rpm values");
+
+    if (!all_paths_resolved || self.engine_audio_.binds.size() >= vise::luau::max_engine_binds ||
+        !vise::luau::spatial_has_room(specs.size())) {
+        lua_pushnil(vm);
+        return 1;
+    }
+
+    std::vector<vise::luau::EngineLoopAsset> decoded;
+    decoded.reserve(specs.size());
+    for (const LoopSpec& spec : specs) {
+        auto wav = load_decoded_audio_file(spec.file);
+        if (!wav) {
+            lua_pushnil(vm);
+            return 1;
+        }
+        decoded.push_back(vise::luau::EngineLoopAsset{std::move(*wav), spec.rpm});
+    }
+
+    const std::uint32_t id =
+        vise::luau::engine_audio_bind(&self, self.engine_audio_, vehicle, std::move(decoded), opts);
+    if (id == 0u)
+        lua_pushnil(vm);
+    else
+        lua_pushnumber(vm, static_cast<double>(id));
+    return 1;
+}
+
+int Script::audio_engine_unbind(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::optional<std::uint32_t> id = check_sound_id(vm);
+    lua_pushboolean(vm, id && vise::luau::engine_audio_unbind(&self, self.engine_audio_, *id) ? 1 : 0);
+    return 1;
+}
+
 int Script::require_module(lua_State* vm)
 {
     auto& self = script(vm);
@@ -8626,21 +9653,57 @@ int Script::require_module(lua_State* vm)
 
     std::string source;
     std::string file_key;
+    std::string chunk_name;
+    const bool package_module = name_view.starts_with("@/");
     try {
-        const char* error = read_module(self.runtime_->directory->directory(), name_view,
-                                        self.runtime_->limits.max_source_bytes, source, &file_key);
-        if (!error) {
-            remember_module_version(self.runtime_->module_fingerprints,
-                                    self.runtime_->directory->directory(), module_key, source);
+        const char* error = nullptr;
+        if (package_module) {
+            if (!self.package_)
+                luaL_errorL(vm, "require() package modules are only available inside a package");
+            const std::string_view local_name = name_view.substr(2u);
+            const auto path =
+                vise::luau::resolve_package_module_path(self.package_->root, local_name);
+            if (!path) {
+                error = "require() rejected invalid or missing package module";
+            } else {
+                // The file cache key is the canonical package module path, so two
+                // spellings of one module share the loaded copy here as well.
+                std::error_code canonical_ec;
+                const auto canonical = std::filesystem::canonical(*path, canonical_ec);
+                const auto key_utf8 = (canonical_ec ? *path : canonical).generic_u8string();
+                file_key.assign(key_utf8.begin(), key_utf8.end());
+                error = read_module_file(*path, self.runtime_->limits.max_source_bytes, source);
+            }
+            chunk_name = "@" + self.package_->id + "/scripts/lib/" +
+                         std::string(local_name) + ".luau";
         } else {
-            self.runtime_->module_fingerprints.erase(module_key);
+            error = read_module(self.runtime_->directory->directory(), name_view,
+                                self.runtime_->limits.max_source_bytes, source, &file_key);
+            if (!error) {
+                remember_module_version(self.runtime_->module_fingerprints,
+                                        self.runtime_->directory->directory(), module_key, source);
+            } else {
+                self.runtime_->module_fingerprints.erase(module_key);
+            }
+            chunk_name = "@lib/" + module_key + ".luau";
         }
-        if (name_len <= vise::luau::max_module_name_bytes &&
-            self.dependencies.size() < max_watched_modules_per_script) {
-            ModuleVersion version;
-            if (!error)
-                version = hash_module_source(source);
-            self.dependencies.try_emplace(module_key, version);
+        // Package-local names are validated without the two-byte `@/` prefix,
+        // and they get their own budget so local imports cannot crowd out the
+        // shared modules the package poll watches.
+        const std::size_t local_name_len = package_module ? name_len - 2u : name_len;
+        if (local_name_len <= vise::luau::max_module_name_bytes) {
+            const auto same_kind = std::count_if(
+                self.dependencies.begin(), self.dependencies.end(),
+                [package_module](const auto& dependency) {
+                    return std::string_view(dependency.first).starts_with("@/") ==
+                           package_module;
+                });
+            if (static_cast<std::size_t>(same_kind) < max_watched_modules_per_script) {
+                ModuleVersion version;
+                if (!error)
+                    version = hash_module_source(source);
+                self.dependencies.try_emplace(module_key, version);
+            }
         }
         if (error)
             luaL_errorL(vm, "%s", error);
@@ -8669,7 +9732,6 @@ int Script::require_module(lua_State* vm)
     if (!bytecode)
         luaL_errorL(vm, "require() failed to compile module");
 
-    const std::string chunk_name = "@lib/" + module_key + ".luau";
     if (luau_load(vm, chunk_name.c_str(), bytecode.get(), bytecode_len, 0) != LUA_OK)
         lua_error(vm);
 
@@ -10012,7 +11074,7 @@ int Script::gameui_phone_select_poll(lua_State* vm)
     return 1;
 }
 
-// vise.gameui.phone.label_rows(hash, on?) -> true | false, reason
+// vise.gameui.phone.label_rows(hash, on?, header?) -> true | false, reason
 int Script::gameui_phone_label_rows(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
@@ -10024,7 +11086,10 @@ int Script::gameui_phone_label_rows(lua_State* vm)
     uint32_t hash = 0u;
     if (!read_gameui_hash(vm, 1, hash))
         return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
-    const int on = lua_isnoneornil(vm, 2) ? 1 : lua_toboolean(vm, 2);
+    int on = lua_isnoneornil(vm, 2) ? 1 : lua_toboolean(vm, 2);
+    // A third argument false: the first row without the section's header.
+    if (on != 0 && !lua_isnoneornil(vm, 3) && !lua_toboolean(vm, 3))
+        on = 2;
     return push_gameui_ok(vm, bridge->phone_label_rows(bridge->ctx, hash, on));
 }
 
@@ -11339,6 +12404,7 @@ int push_gameui_picture_key(lua_State* vm, uint64_t key)
 
 int Script::gameui_picture_load(lua_State* vm)
 {
+    auto& self = script(vm);
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
@@ -11346,6 +12412,72 @@ int Script::gameui_picture_load(lua_State* vm)
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* path = luaL_checkstring(vm, 1);
     const char* name = lua_isnoneornil(vm, 2) ? nullptr : luaL_checkstring(vm, 2);
+
+    std::string resolved_path;
+    std::string prefixed_name;
+    const std::string_view path_view(path);
+    if (self.package() && path_view.starts_with("@/")) {
+        const auto asset = self.package_asset(path_view);
+        if (!asset)
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        const std::u8string utf8 = asset->u8string();
+        resolved_path.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+        path = resolved_path.c_str();
+    }
+    if (const auto* package = self.package()) {
+        // The game's picture dictionary is global, so a package's default name lives
+        // under its id: two packages may both ship "icon.png". A subdirectory below
+        // assets/ is part of the name, so `@/assets/a/icon.png` and
+        // `@/assets/b/icon.png` stay distinct. An explicit name is the caller's key
+        // for the dictionary and joaat lookup: pass it through unchanged.
+        if (name == nullptr) {
+            std::string_view identity = path_view;
+            if (identity.starts_with("@/")) {
+                identity.remove_prefix(2u);
+                if (identity.starts_with("assets/"))
+                    identity.remove_prefix(7u);
+            } else {
+                const std::size_t slash = identity.find_last_of("/\\");
+                if (slash != std::string_view::npos)
+                    identity.remove_prefix(slash + 1u);
+            }
+            const std::size_t dot = identity.rfind('.');
+            std::string extension;
+            if (dot != std::string_view::npos && dot > 0u) {
+                extension.assign(identity.substr(dot + 1u));
+                for (char& c : extension) {
+                    if (c >= 'A' && c <= 'Z')
+                        c = static_cast<char>(c - 'A' + 'a');
+                }
+                identity = identity.substr(0u, dot);
+            }
+            prefixed_name = package->id + "/";
+            prefixed_name.append(identity);
+            // PNG keeps the documented extension-less default; other supported
+            // formats carry their extension so icon.png and icon.jpg can coexist.
+            if (!extension.empty() && extension != "png") {
+                prefixed_name.push_back('.');
+                prefixed_name.append(extension);
+            }
+            if (prefixed_name.size() > max_picture_name_bytes) {
+                // Keep a bounded, deterministic key for deep package paths: the
+                // dictionary refuses names over 255 bytes. An explicit name still
+                // wins, and short paths keep the documented readable form.
+                std::uint64_t hash = 14695981039346656037ull;
+                for (const unsigned char byte : prefixed_name) {
+                    hash ^= byte;
+                    hash *= 1099511628211ull;
+                }
+                std::array<char, 20> suffix{};
+                std::snprintf(suffix.data(), suffix.size(), "/%016llx",
+                              static_cast<unsigned long long>(hash));
+                prefixed_name.assign(package->id);
+                prefixed_name.append(suffix.data());
+            }
+            name = prefixed_name.c_str();
+        }
+    }
+
     uint64_t key = 0u;
     const vise_status_t status = bridge->picture_load(bridge->ctx, path, name, &key);
     if (status == VISE_ERR_NOT_SUPPORTED) {
@@ -12677,6 +13809,15 @@ const vise_item_catalog_api_v1* Script::item_api(lua_State* vm)
     return item_api_usable(api) ? api : nullptr;
 }
 
+const vise_weapon_api_v1* Script::registered_weapon_api(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    if (!rt)
+        return nullptr;
+    const auto* api = rt->weapon_api.load(std::memory_order_acquire);
+    return weapon_api_usable(api) ? api : nullptr;
+}
+
 void Script::release_shop_entries() noexcept
 {
     const auto* api = runtime_ ? runtime_->shop_api.load(std::memory_order_acquire) : nullptr;
@@ -13032,6 +14173,296 @@ int Script::item_list_registered(lua_State* vm)
             lua_pushstring(vm, rec.name);
             lua_setfield(vm, -2, "name");
         }
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+namespace {
+
+void push_weapon_key(lua_State* vm, const char* field, uint64_t key)
+{
+    if (key == 0u) {
+        lua_pushnil(vm);
+    } else {
+        char text[24];
+        std::snprintf(text, sizeof(text), "0x%016llX", static_cast<unsigned long long>(key));
+        lua_pushstring(vm, text);
+    }
+    lua_setfield(vm, -2, field);
+}
+
+void push_weapon_info_table(lua_State* vm, const vise_weapon_info_v1& info)
+{
+    lua_createtable(vm, 0, 12);
+    lua_pushnumber(vm, static_cast<double>(info.weapon_hash));
+    lua_setfield(vm, -2, "weapon_hash");
+    lua_pushnumber(vm, static_cast<double>(info.spec_hash));
+    lua_setfield(vm, -2, "spec_hash");
+    lua_pushnumber(vm, static_cast<double>(info.spec_hash));
+    lua_setfield(vm, -2, "item_hash");
+    lua_pushnumber(vm, static_cast<double>(info.template_weapon_hash));
+    lua_setfield(vm, -2, "template_weapon_hash");
+    lua_pushnumber(vm, static_cast<double>(info.template_spec_hash));
+    lua_setfield(vm, -2, "template_spec_hash");
+    lua_pushnumber(vm, static_cast<double>(info.label_text));
+    lua_setfield(vm, -2, "label_text");
+    if (info.label != nullptr)
+        lua_pushstring(vm, info.label);
+    else
+        lua_pushnil(vm);
+    lua_setfield(vm, -2, "label");
+    if (info.icon_name != nullptr)
+        lua_pushstring(vm, info.icon_name);
+    else
+        lua_pushnil(vm);
+    lua_setfield(vm, -2, "icon");
+    push_weapon_key(vm, "icon_key", info.icon_key);
+    push_weapon_key(vm, "template_icon_key", info.template_icon_key);
+    lua_pushnumber(vm, static_cast<double>(info.icon_swapped));
+    lua_setfield(vm, -2, "icon_swapped");
+    lua_pushboolean(vm, info.droppable != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "droppable");
+}
+
+bool parse_u64_hex(const char* text, size_t length, uint64_t& out) noexcept
+{
+    if (!text || length < 3u || length > 18u || text[0] != '0' || (text[1] != 'x' && text[1] != 'X'))
+        return false;
+    uint64_t value = 0u;
+    for (size_t i = 2u; i < length; ++i) {
+        const char ch = text[i];
+        uint32_t digit = 0u;
+        if (ch >= '0' && ch <= '9')
+            digit = static_cast<uint32_t>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f')
+            digit = static_cast<uint32_t>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F')
+            digit = static_cast<uint32_t>(ch - 'A' + 10);
+        else
+            return false;
+        // 16 hex digits fill a u64. Another digit would shift the top nibble out.
+        if (value > 0x0FFFFFFFFFFFFFFFull)
+            return false;
+        value = (value << 4u) | digit;
+    }
+    out = value;
+    return value != 0u;
+}
+
+bool copy_small_text(const char* text, size_t length, char* out, size_t cap) noexcept
+{
+    if (!text || length == 0u || length >= cap || length > 255u)
+        return false;
+    std::memcpy(out, text, length);
+    out[length] = '\0';
+    return true;
+}
+
+// Reads an optional icon option: nil/false -> none; string "0x..." -> u64 key;
+// number -> u64 key (exact up to 2^53); any other string -> texture name.
+const char* read_weapon_key_option(lua_State* vm, int table, const char* primary, const char* alias,
+                                   char* name_buf, size_t name_cap, uint64_t& key)
+{
+    key = 0u;
+    name_buf[0] = '\0';
+    push_shop_field(vm, table, primary, alias);
+    const int type = lua_type(vm, -1);
+    if (type == LUA_TNIL || type == LUA_TBOOLEAN) {
+        lua_pop(vm, 1);
+        return nullptr;
+    }
+    if (type == LUA_TSTRING) {
+        size_t length = 0u;
+        const char* text = lua_tolstring(vm, -1, &length);
+        if (length >= 3u && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+            const bool ok = parse_u64_hex(text, length, key);
+            lua_pop(vm, 1);
+            return ok ? nullptr : "invalid icon key";
+        }
+        const bool ok = copy_small_text(text, length, name_buf, name_cap);
+        lua_pop(vm, 1);
+        return ok ? nullptr : "invalid icon";
+    }
+    if (type == LUA_TNUMBER) {
+        const double value = lua_tonumber(vm, -1);
+        if (!std::isfinite(value) || value < 0.0 || value > 9007199254740991.0 ||
+            std::floor(value) != value) {
+            lua_pop(vm, 1);
+            return "invalid icon";
+        }
+        key = static_cast<uint64_t>(value);
+        lua_pop(vm, 1);
+        return nullptr;
+    }
+    lua_pop(vm, 1);
+    return "invalid icon";
+}
+
+} // namespace
+
+int Script::weapon_can_register(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    const bool available = api && api->is_available && api->is_available(api->ctx) != 0;
+    lua_pushboolean(vm, available ? 1 : 0);
+    return 1;
+}
+
+int Script::weapon_register(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    if (!api)
+        return push_shop_fail(vm, "weapon registration unavailable");
+    if (lua_type(vm, 1) != LUA_TTABLE)
+        return push_shop_fail(vm, "options must be a table");
+
+    vise_weapon_register_v1 item{};
+    item.size = static_cast<uint32_t>(sizeof(item));
+
+    push_shop_field(vm, 1, "name", "weapon");
+    if (!read_shop_u32(vm, -1, item.weapon_hash, false)) {
+        lua_pop(vm, 1);
+        return push_shop_fail(vm, "invalid name");
+    }
+    lua_pop(vm, 1);
+
+    push_shop_field(vm, 1, "spec", "spec_name");
+    if (!lua_isnil(vm, -1)) {
+        if (!read_shop_u32(vm, -1, item.spec_hash, false)) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid spec");
+        }
+    }
+    lua_pop(vm, 1);
+    if (item.spec_hash == 0u)
+        item.spec_hash = item.weapon_hash;
+
+    char template_text[256]{};
+    push_shop_field(vm, 1, "template", "template_hash");
+    const int template_type = lua_type(vm, -1);
+    if (template_type == LUA_TSTRING) {
+        size_t length = 0u;
+        const char* text = lua_tolstring(vm, -1, &length);
+        if (!copy_small_text(text, length, template_text, sizeof(template_text))) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid template");
+        }
+        if (!read_shop_u32(vm, -1, item.template_hash, false)) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid template");
+        }
+    } else if (template_type == LUA_TNUMBER) {
+        if (!read_shop_u32(vm, -1, item.template_hash, false)) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid template");
+        }
+    } else {
+        lua_pop(vm, 1);
+        return push_shop_fail(vm, "invalid template");
+    }
+    lua_pop(vm, 1);
+
+    char label_buf[256]{};
+    push_shop_field(vm, 1, "label", nullptr);
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TSTRING) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid label");
+        }
+        size_t length = 0u;
+        const char* text = lua_tolstring(vm, -1, &length);
+        if (length != 0u && !copy_small_text(text, length, label_buf, sizeof(label_buf))) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid label");
+        }
+    }
+    lua_pop(vm, 1);
+    if (label_buf[0] != '\0')
+        item.label = label_buf;
+
+    char icon_buf[256]{};
+    if (const char* error = read_weapon_key_option(vm, 1, "icon", nullptr, icon_buf,
+                                                   sizeof(icon_buf), item.icon_key))
+        return push_shop_fail(vm, error);
+    if (icon_buf[0] != '\0')
+        item.icon_name = icon_buf;
+
+    char template_icon_buf[256]{};
+    push_shop_field(vm, 1, "template_icon", nullptr);
+    if (lua_isnil(vm, -1) && template_text[0] != '\0') {
+        lua_pop(vm, 1);
+        std::memcpy(template_icon_buf, template_text, sizeof(template_icon_buf));
+        item.template_icon_name = template_icon_buf;
+    } else {
+        lua_pop(vm, 1);
+        if (const char* error = read_weapon_key_option(vm, 1, "template_icon", nullptr,
+                                                       template_icon_buf,
+                                                       sizeof(template_icon_buf),
+                                                       item.template_icon_key))
+            return push_shop_fail(vm, error);
+        if (template_icon_buf[0] != '\0')
+            item.template_icon_name = template_icon_buf;
+    }
+
+    push_shop_field(vm, 1, "droppable", nullptr);
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TBOOLEAN) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid droppable");
+        }
+        const bool droppable = lua_toboolean(vm, -1) != 0;
+        lua_pop(vm, 1);
+        if (!droppable)
+            return push_shop_fail(vm, "droppable=false is not supported; weapons drop natively");
+    } else {
+        lua_pop(vm, 1);
+    }
+
+    vise_weapon_info_v1 info{};
+    info.size = static_cast<uint32_t>(sizeof(info));
+    const vise_status_t status = api->register_weapon(api->ctx, &item, &info);
+    if (status != VISE_OK)
+        return push_shop_fail(vm, vise_status_name(status));
+    lua_pushboolean(vm, 1);
+    push_weapon_info_table(vm, info);
+    return 2;
+}
+
+int Script::weapon_is_registered(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    uint32_t key = 0u;
+    const bool registered = api != nullptr && read_shop_u32(vm, 1, key, false) &&
+                            api->is_registered(api->ctx, key) != 0;
+    lua_pushboolean(vm, registered ? 1 : 0);
+    return 1;
+}
+
+int Script::weapon_registered_count(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    const uint32_t count = api ? api->registered_count(api->ctx) : 0u;
+    lua_pushnumber(vm, static_cast<double>(count));
+    return 1;
+}
+
+int Script::weapon_list_registered(lua_State* vm)
+{
+    const auto* api = registered_weapon_api(vm);
+    std::array<vise_weapon_info_v1, vise::core::kWeaponMaxCustom> rows{};
+    uint32_t count = 0u;
+    if (api) {
+        for (auto& row : rows)
+            row.size = static_cast<uint32_t>(sizeof(row));
+        const auto status = api->list_registered(api->ctx, rows.data(),
+                                                 static_cast<uint32_t>(rows.size()), &count);
+        if (status != VISE_OK || count > rows.size())
+            count = 0u;
+    }
+    lua_createtable(vm, static_cast<int>(count), 0);
+    for (uint32_t i = 0u; i < count; ++i) {
+        push_weapon_info_table(vm, rows[i]);
         lua_rawseti(vm, -2, static_cast<int>(i + 1u));
     }
     return 1;
@@ -13709,6 +15140,12 @@ void VISE_CALL Runtime::tick(void* userdata, double dt) noexcept
         return;
     runtime->script_thread_token.store(current_thread_token(), std::memory_order_release);
     vise::luau::poll_input_backend();
+    std::uint64_t image_base = 0u;
+    vise_target_image_info_v1 image{};
+    image.size = sizeof(image);
+    if (runtime->host.target_image(&image) == VISE_OK)
+        image_base = image.base_address;
+    vise::luau::set_pad_game_image_base(image_base);
     vise::luau::poll_pad_backend();
     runtime->tick_locked(dt);
 }
@@ -13856,6 +15293,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->release_shop_resources();
         runtime->shop_api.store(nullptr, std::memory_order_release);
         runtime->item_api.store(nullptr, std::memory_order_release);
+        runtime->weapon_api.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
         event_handle = runtime->event_handle;
         anim_event_handle = runtime->anim_event_handle;
@@ -13949,12 +15387,85 @@ VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
             return VISE_ERR_INVALID_ARG;
 #endif
         std::error_code error;
-        if (!std::filesystem::is_directory(std::filesystem::symlink_status(path, error)) || error)
+        const auto scripts_status = std::filesystem::symlink_status(path, error);
+        const bool scripts_missing =
+            error == std::errc::no_such_file_or_directory ||
+            (!error && scripts_status.type() == std::filesystem::file_type::not_found);
+        const bool scripts_directory =
+            !error && std::filesystem::is_directory(scripts_status);
+        if (!scripts_directory && !scripts_missing)
             return VISE_ERR_INVALID_ARG;
-        runtime->limits = vise::luau::load_luau_limits_for_scripts_dir(path);
-        runtime->queued_storage.set_max_bytes(runtime->limits.max_storage_bytes);
-        runtime->directory.emplace(std::move(path), runtime->limits.max_scripts,
-                                   runtime->limits.max_source_bytes);
+
+        // Packages live beside the scripts root; the same rule in core and here
+        // covers a custom `scripts_dir`: `<scripts_dir>/../packages/`.
+        const std::u8string scripts_u8 = path.u8string();
+        const std::string_view scripts_text(
+            reinterpret_cast<const char*>(scripts_u8.data()), scripts_u8.size());
+        const std::filesystem::path packages_dir =
+            vise::mod_package::packages_root_for_scripts({}, scripts_text);
+        std::error_code packages_ec;
+        const auto packages_status =
+            std::filesystem::symlink_status(packages_dir, packages_ec);
+        const bool packages_missing =
+            packages_ec == std::errc::no_such_file_or_directory ||
+            (!packages_ec && packages_status.type() == std::filesystem::file_type::not_found);
+        const bool packages_present =
+            !packages_missing && !packages_ec &&
+            std::filesystem::is_directory(packages_status) &&
+            !vise::mod_package::is_link_or_reparse_point(packages_dir);
+        // A package-only install may have no flat scripts folder at all; an
+        // existing flat path that is not a directory is still rejected.
+        if (scripts_missing && !packages_present)
+            return VISE_ERR_INVALID_ARG;
+
+        const vise::luau::LuauLimits limits =
+            vise::luau::load_luau_limits_for_scripts_dir(path);
+        // Build every piece in local state first: a failure here must leave the
+        // runtime unregistered so the host can retry the whole call.
+        vise::luau::DirectoryWatch directory_watch(path, limits.max_scripts,
+                                                   limits.max_source_bytes);
+        std::optional<vise::luau::PackageWatch> packages;
+        std::set<std::u8string> shadowed_flat;
+
+        if (packages_present) {
+            Runtime* raw = runtime.get();
+            packages.emplace(packages_dir, limits.max_source_bytes,
+                             [raw](std::string_view line) { raw->host.log(VISE_LOG_WARN, line); });
+            for (const auto& package : packages->packages()) {
+                const std::string flat = package.id + ".luau";
+                shadowed_flat.insert(flat_shadow_key(std::u8string_view(
+                    reinterpret_cast<const char8_t*>(flat.data()), flat.size())));
+            }
+            if (!packages->packages().empty()) {
+                const std::u8string packages_u8 = packages_dir.u8string();
+                const std::string packages_text(reinterpret_cast<const char*>(packages_u8.data()),
+                                                packages_u8.size());
+                runtime->host.log(
+                    VISE_LOG_INFO,
+                    "luau packages discovered: " +
+                        std::to_string(packages->packages().size()) +
+                        " package(s) under '" + packages_text + "'");
+            }
+            // One startup line per name the package tree takes over, since the
+            // watcher drops those flat files before they are ever read.
+            for (const auto& package : packages->packages()) {
+                std::error_code flat_ec;
+                const std::filesystem::path flat = path / (package.id + ".luau");
+                if (std::filesystem::is_regular_file(
+                        std::filesystem::symlink_status(flat, flat_ec)) &&
+                    !flat_ec) {
+                    runtime->host.log(VISE_LOG_WARN,
+                                      "Luau package '" + package.id +
+                                          "' wins over flat script '" + package.id + ".luau'");
+                }
+            }
+        }
+        directory_watch.set_shadowed_names(shadowed_flat);
+
+        runtime->limits = limits;
+        runtime->queued_storage.set_max_bytes(limits.max_storage_bytes);
+        runtime->directory.emplace(std::move(directory_watch));
+        runtime->packages = std::move(packages);
         return VISE_OK;
     } catch (const std::bad_alloc&) {
         return VISE_ERR_OUT_OF_MEMORY;
@@ -14017,6 +15528,17 @@ VISE_LUAU_SET_ITEM_CATALOG_BRIDGE(const vise_item_catalog_api_v1* bridge)
     if (bridge && !item_api_usable(bridge))
         return VISE_ERR_ABI_MISMATCH;
     runtime->item_api.store(bridge, std::memory_order_release);
+    return VISE_OK;
+}
+
+VISE_LUAU_SET_WEAPON_BRIDGE(const vise_weapon_api_v1* bridge)
+{
+    ScopedLock lock(runtime_mutex);
+    if (!runtime || runtime->shutting_down)
+        return VISE_ERR_UNAVAILABLE;
+    if (bridge && !weapon_api_usable(bridge))
+        return VISE_ERR_ABI_MISMATCH;
+    runtime->weapon_api.store(bridge, std::memory_order_release);
     return VISE_OK;
 }
 

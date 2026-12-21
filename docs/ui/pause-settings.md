@@ -13,7 +13,13 @@ before the parser, and the attached widget tree is walked to map our copies.
   when the `+0x1A` array flag is set). It requires six rows with at least one child each, then asks the
   title's own attribute lookup (`0x44FDF0`, `add rcx,8; jmp`) for the seventh child's `type` and
   requires `rage__fwuiStackPanel`. The row child counts vary (5,4,5,5,5,4,5 here), so homogeneity is
-  not part of the match. The detour also matches nested parse calls. The array parser is called twice
+  not part of the match. The element's own item, its parent at `+0x28` (the title's `insert_after`,
+  `0x4FB59E0`, copies that link), must be a `rage__fwuiStackPanel` too. A screen loaded at boot has a
+  look-alike, the `Children` of a `rage__fwuiGrid` with the same seven-child shape. A row copied into
+  it doubled the phone home's app-name pill whenever a row existed before that screen loaded (e.g. one
+  added at plugin load). That list is left alone and logged
+  `game ui pause parser: a list shaped like the pause list, not in a stack panel, left alone element=...`
+  (up to four times). The detour also matches nested parse calls. The array parser is called twice
   for the same source element (a sizing pass and a fill pass), so an element that already got its copy
   is remembered and skipped; without that the list grew by two rows per opening. When the parser sees
   a 6..9-child candidate it logs
@@ -64,14 +70,31 @@ descriptor but do not advertise `pause_menu_order` or `pause_menu_quit_icon`.
 - `VISE_PAUSE_ICON_NONE` (1) returns `VISE_ERR_NOT_SUPPORTED`: hiding a pause
   icon has no verified operation yet.
 - `VISE_PAUSE_ICON_STOCK` (2) clones stock child `icon_index` (0..5), including
-  its icon. The custom label replaces text hashes found on that template.
-- `VISE_PAUSE_ICON_KEY` (3) returns `VISE_ERR_NOT_SUPPORTED` for every key.
-- Fork-only `VISE_PAUSE_ICON_QUIT_TEXTURE` (8) selects the verified stock Quit texture.
+  its icon. `icon_index` 6 clones Settings and replaces its pause icon texture
+  pair with the stock Quit door/exit icon (`0x0BC80642` normal / `0xBD1D2485`
+  focused in texture set `0xF12C8D5E71C5119B`). The custom label replaces text
+  hashes found on that template.
+- `VISE_PAUSE_ICON_KEY` (3) returns `VISE_ERR_NOT_SUPPORTED` for every key:
+  no pause texture field has been verified. Phone texture offsets do not apply.
+- Fork-only `VISE_PAUSE_ICON_QUIT_TEXTURE` (8) selects the same verified stock Quit texture.
   Legacy icon descriptors clone Settings and change only icon leaves, preserving native row actions.
 
 Use a host with ABI minor 9 or later for icon selection. Older hosts accept
 the descriptor prefix and retain their default Settings icon. An older
 internal backend reports unsupported when it cannot honor another stock template.
+
+Each build snapshots the registered row IDs, labels and stock templates through parsing and
+attach, in registration order for equal priorities. Explicitly ordered entries sort by priority;
+reusing a removed entry's slot appends the new row after surviving entries with the same priority.
+Clones receive distinct source `Name` strings in owned storage so the
+title does not share Settings focus/bindings between them; widget lookup uses the row ID.
+All of this remains internal: the public ABI is still 1.10 with the existing icon tail.
+
+Accept on an attached, focused explicitly ordered native row is consumed even when its
+callback returns zero; the copied stock Settings action must never run for that row.
+Default-priority native rows use upstream pass-through for a zero callback return;
+an unavailable callback is still consumed.
+Other unhandled custom-page commands retain their existing pass-through behavior.
 
 Focus transitions clear the cloned row's verified highlight bit `0x2000` at
 widget `+0x148`, under the fault guard and a row-vtable check. Stock-row focus
@@ -81,13 +104,33 @@ focus to an attached custom row. Explicitly ordered native rows may dispatch Acc
 when their focused widget is known and router capture is unavailable; a known foreign
 router still follows the original path. An Accept never establishes router ownership.
 Custom-page commands require the captured router. The router's three binding-list
-counts must also match its focus-time stamp.
+counts must also match its settled stamp, taken when the router's dispatch that
+delivered focus returns. While it moves focus its second binding list is empty
+(`(2,0,1)` at FocusGained, `(2,2,1)` before and after); a nested dispatch of the
+same router leaves the stamp to the outer dispatch.
 Returning from a custom page restores the index but requires fresh focus to arm Accept.
 Ordered rows retain widget associations across visibility changes until the next
 pause-list attachment. Rebuilding discards all previous associations, even when
 the new list contains fewer rows. A closed-menu tick alone does not clear ordered
 focus; focus loss on the ordered widget or stock Settings while hidden clears it.
-The visibility check uses the live `0x052295A0` layout (`+0x1C`, `+0x20`, `+0x22`).
+Closing Pause clears default-priority focus, router ownership and cached default-priority
+widget pointers, including on the game-thread tick.
+The visibility check reads the HUD screen manager through the pointer at
+`0x0999ABD8` (the slot holds the manager's address; it is not the manager), finds
+`PauseMenu` (`0x01C46AD2`) in the table at manager `+0x20` (count `u16` at `+0x28`),
+and applies the `0x052295A0` predicate to the entry's component: visibility bits
+`+0x34`, hidden `+0x38`, state `+0x3A` (2 while shown). `0x052295A0` itself reads
+them as `+0x1C`, `+0x20`, `+0x22` of what the component's vtable slot `+0x28`
+returns (`0x04DF8430`: `lea rax,[rcx+18h]`, so component `+0x18`). These layout
+corrections come from the live observations recorded with PR #356.
+
+The v0.8.0 Accept path used the focused row directly. v0.9.0 added visibility and
+router-ownership gates, but read the screen-manager slot as the manager and applied the
+visibility offsets before the component's `+0x18` adjustment. It also stamped binding
+counts while focus dispatch temporarily emptied a list. Those failures rejected custom
+rows and let their cloned Settings bindings run (#357). The corrected visibility and
+settled router stamp retain the ownership checks; the fork additionally preserves
+its ABI 1.11 extensions and explicitly ordered focus fallback.
 
 ### Guarded pause-menu save bridge
 

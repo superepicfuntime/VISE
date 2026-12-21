@@ -101,6 +101,44 @@ constexpr Dx12ClientSize classify_overlay_client_size(double width, double heigh
     return classify_overlay_client_size(static_cast<int64_t>(width), static_cast<int64_t>(height));
 }
 
+struct Dx12OverlayScaleTransform {
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    float font_scale = 1.0f;
+    bool scale_draw_data = false;
+};
+
+// Maps client-space ImGui layout and input onto the DX12 backbuffer. When the
+// window client area and swap-chain backbuffer have different aspect ratios
+// (stretched ultrawide or resized windowed mode), vertices and clip rects scale
+// independently per axis while text rasterization density stays scalar and
+// clamped to [0.25, 4.0].
+constexpr Dx12OverlayScaleTransform compute_overlay_scale_transform(
+    uint32_t target_w, uint32_t target_h,
+    float display_w, float display_h) noexcept
+{
+    Dx12OverlayScaleTransform out{};
+    const bool display_valid =
+        display_w > 1.0f && display_h > 1.0f &&
+        display_w <= 1.0e12f && display_h <= 1.0e12f;
+    if (target_w == 0u || target_h == 0u || !display_valid)
+        return out;
+
+    out.scale_x = static_cast<float>(target_w) / display_w;
+    out.scale_y = static_cast<float>(target_h) / display_h;
+    float font_scale = (out.scale_x < out.scale_y) ? out.scale_x : out.scale_y;
+    if (!(font_scale > 0.25f)) {
+        font_scale = 0.25f;
+    } else if (font_scale > 4.0f) {
+        font_scale = 4.0f;
+    }
+    out.font_scale = font_scale;
+    const float dx = (out.scale_x >= 1.0f) ? (out.scale_x - 1.0f) : (1.0f - out.scale_x);
+    const float dy = (out.scale_y >= 1.0f) ? (out.scale_y - 1.0f) : (1.0f - out.scale_y);
+    out.scale_draw_data = (dx > 0.001f) || (dy > 0.001f);
+    return out;
+}
+
 // DXGI documents 0 as "keep the current buffer count" (Frame Generation / Streamline
 // passes 0 or flips between 2 and 3+). 0 means the count cannot be used.
 constexpr uint32_t resolve_swapchain_buffer_count(uint32_t requested,
@@ -208,11 +246,38 @@ struct ViseUiDrawBridge {
     void (VISE_CALL* draw_rect_outline)(void* ctx, float x, float y, float w, float h,
                                         float r, float g, float b, float a,
                                         float rounding, float thickness) = nullptr;
+
+    // One UV rectangle of the static game atlas. The host uploads that picture
+    // once; this does not stream the RGBA buffer. Check size before calling.
+    int (VISE_CALL* draw_game_atlas)(void* ctx,
+                                     float x, float y, float w, float h,
+                                     float u0, float v0, float u1, float v1,
+                                     float r, float g, float b, float a) = nullptr;
+
+    // Appended. Same pixels as vise_draw_api_v1::draw_rect_gradient /
+    // draw_text_px / measure_text_px. Callers check size before use.
+    void (VISE_CALL* draw_rect_gradient)(void* ctx,
+                                         float x, float y, float w, float h,
+                                         float r0, float g0, float b0, float a0,
+                                         float r1, float g1, float b1, float a1,
+                                         int32_t direction) = nullptr;
+    void (VISE_CALL* draw_text_px)(void* ctx,
+                                   float x, float y, const char* text,
+                                   float size_px, int32_t weight,
+                                   float r, float g, float b, float a,
+                                   int32_t align) = nullptr;
+    void (VISE_CALL* measure_text_px)(void* ctx, const char* text,
+                                      float size_px, int32_t weight,
+                                      float* out_w, float* out_h) = nullptr;
 };
 
 // Returns a populated Dear ImGui-backed ViseUiDrawBridge (safe no-op if
 // called outside an active ImGui frame or when ImGui is disabled).
 ViseUiDrawBridge make_imgui_ui_draw_bridge() noexcept;
+
+// Copies the game atlas into the installed overlay. True when no overlay is
+// installed (nothing to keep) or the pixels are stored.
+bool store_installed_game_atlas(const uint8_t* rgba, uint32_t width, uint32_t height) noexcept;
 
 struct Dx12OverlayStatus {
     std::string vise_version = "0.1.0";
@@ -294,8 +359,11 @@ public:
     void set_config(const Config& config) noexcept;
     Config config() const noexcept;
 
-    // Directory that vise.ui.draw_image paths are resolved under.
+    // Directory that vise.ui.draw_image paths are resolved under. The first
+    // root is the flat scripts directory; later roots are runner `packages/`
+    // roots that additionally allow `<id>/assets/...` files.
     void set_asset_root(const std::filesystem::path& root);
+    void set_asset_roots(const std::vector<std::filesystem::path>& roots);
 
     // Discovers DX12 COM vtables via probe_dx12_vtables and installs Present,
     // ResizeBuffers, and ExecuteCommandLists hooks process-wide.
@@ -403,9 +471,22 @@ public:
     // RGBA8 picture (any thread), draw_compat_layer draws the last one (render thread).
     bool set_compat_layer(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride_bytes);
     bool draw_compat_layer(float x, float y, float w, float h);
+    // Keeps one RGBA copy of the game atlas and uploads it once on the render
+    // thread. A later call with the same size does not copy again.
+    bool upload_game_atlas(const uint8_t* rgba, uint32_t width, uint32_t height);
+    bool draw_game_atlas(float x, float y, float w, float h,
+                         float u0, float v0, float u1, float v1,
+                         float r, float g, float b, float a);
+    uint32_t game_atlas_stores() const noexcept;
     void get_viewport_size(float* out_w, float* out_h) const noexcept;
     void push_clip_rect(float x, float y, float w, float h) noexcept;
     void pop_clip_rect() noexcept;
+    struct ClipDepth {
+        std::size_t stack_depth = 0u;
+        int pushed = 0;
+    };
+    ClipDepth clip_depth() const noexcept { return {clip_push_stack_.size(), clip_push_depth_}; }
+    void restore_clip_depth(ClipDepth saved) noexcept;
     void draw_rect_outline(float x, float y, float w, float h,
                            float r, float g, float b, float a,
                            float rounding, float thickness) noexcept;
@@ -534,8 +615,15 @@ private:
         bool resource_is_psr = false;
         bool gpu_failed = false;
         bool compat_layer = false;
+        bool static_atlas = false;
     };
     struct RetiredCanvas {
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        std::vector<uint8_t> staging;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        bool needs_flush = false;
+        bool resource_is_psr = false;
         Microsoft::WRL::ComPtr<ID3D12Resource> texture;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, max_buffers> upload_buffers{};
         std::array<uint8_t*, max_buffers> upload_mapped{};
@@ -619,7 +707,7 @@ private:
     void* core_observer_ctx_ = nullptr;
 
     std::unordered_map<std::string, CachedTexture> images_{};
-    std::filesystem::path asset_root_{};
+    std::vector<std::filesystem::path> asset_roots_{};
 
     struct FontEntry {
         uint32_t handle = 0;
@@ -640,6 +728,7 @@ private:
     float font_ui_scale_ = 1.0f;
     int font_push_depth_ = 0;
     int clip_push_depth_ = 0;
+    std::vector<uint8_t> clip_push_stack_{};
 
     mutable std::mutex canvas_mutex_{};
     uint32_t next_canvas_id_ = 1u;
@@ -648,6 +737,7 @@ private:
     std::mutex compat_layer_mutex_{};       // one picture handed over at a time
     std::vector<uint8_t> compat_layer_spare_{};
     std::atomic<uint32_t> compat_layer_id_{0u};
+    std::atomic<uint32_t> game_atlas_stores_{0u};
 
     std::atomic<bool> device_lost_{false};
     std::atomic<bool> device_lost_noted_{false};

@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 
 #include <vise/dx12_imgui_overlay.hpp>
+#include <vise/overlay_asset_validation.hpp>
 #include <vise/offline_core.hpp>
 #include <vise.hpp>
 
@@ -27,6 +28,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -345,6 +347,8 @@ struct PluginTestState {
     bool abi110_api_present = false;
     bool abi110_canvas_ok = false;
     bool abi110_canvas_destroyed = false;
+    bool abi110_clip_isolated = false;
+    uint32_t abi110_canvas_id = 0u;
 };
 
 void log_sink(void* ctx, vise_log_level_t, vise_str_view_t message) noexcept
@@ -612,8 +616,114 @@ int test_swapchain_edge_policy()
         !should_retarget_output_window(false, false, false))
         return fail("output-window retarget policy mismatch");
 
+    const auto near_eq = [](float a, float b, float eps = 1e-4f) {
+        return std::fabs(a - b) <= eps;
+    };
+
+    // 1:1 native 16:9 needs no draw-data transform.
+    const auto native_1080 = vise::core::compute_overlay_scale_transform(1920u, 1080u, 1920.0f, 1080.0f);
+    if (!near_eq(native_1080.scale_x, 1.0f) || !near_eq(native_1080.scale_y, 1.0f) ||
+        !near_eq(native_1080.font_scale, 1.0f) || native_1080.scale_draw_data)
+        return fail("1:1 16:9 overlay transform should stay identity");
+
+    // Matching 16:9 aspect ratio (4K backbuffer on 1080p client) scales uniformly 2x.
+    const auto uniform_4k = vise::core::compute_overlay_scale_transform(3840u, 2160u, 1920.0f, 1080.0f);
+    if (!near_eq(uniform_4k.scale_x, 2.0f) || !near_eq(uniform_4k.scale_y, 2.0f) ||
+        !near_eq(uniform_4k.font_scale, 2.0f) || !uniform_4k.scale_draw_data)
+        return fail("matching 16:9 4K->1080p transform should scale uniformly 2x");
+
+    // Stretched ultrawide window (PR #363 repro: 3840x2160 backbuffer, 3734x1616 client).
+    const auto stretched_uw = vise::core::compute_overlay_scale_transform(3840u, 2160u, 3734.0f, 1616.0f);
+    const float expected_sx = 3840.0f / 3734.0f;
+    const float expected_sy = 2160.0f / 1616.0f;
+    if (!near_eq(stretched_uw.scale_x, expected_sx) ||
+        !near_eq(stretched_uw.scale_y, expected_sy) ||
+        !near_eq(stretched_uw.font_scale, expected_sx) ||
+        !stretched_uw.scale_draw_data)
+        return fail("stretched ultrawide transform must keep independent axis scales and min font scale");
+    const float hud_y_frac = 0.986f;
+    const float transformed_y_frac = (hud_y_frac * 1616.0f * stretched_uw.scale_y) / 2160.0f;
+    const float clip_right = 3734.0f * stretched_uw.scale_x;
+    const float clip_bottom = 1616.0f * stretched_uw.scale_y;
+    if (!near_eq(transformed_y_frac, hud_y_frac) ||
+        !near_eq(clip_right, 3840.0f, 1e-2f) || !near_eq(clip_bottom, 2160.0f, 1e-2f))
+        return fail("stretched ultrawide HUD Y fraction or clip rect drifted off backbuffer");
+
+    // 32:9 ultrawide where X is 1.0 and only Y differs (3840x2160 backbuffer, 3840x1080 client).
+    const auto uw_32_9 = vise::core::compute_overlay_scale_transform(3840u, 2160u, 3840.0f, 1080.0f);
+    if (!near_eq(uw_32_9.scale_x, 1.0f) || !near_eq(uw_32_9.scale_y, 2.0f) ||
+        !near_eq(uw_32_9.font_scale, 1.0f) || !uw_32_9.scale_draw_data)
+        return fail("32:9 window with unit X scale must still transform Y axis onto backbuffer");
+
+    // Narrower/taller window (3840x2160 backbuffer, 1440x1616 client).
+    const auto narrow = vise::core::compute_overlay_scale_transform(3840u, 2160u, 1440.0f, 1616.0f);
+    if (!near_eq(narrow.scale_x, 3840.0f / 1440.0f) ||
+        !near_eq(narrow.scale_y, 2160.0f / 1616.0f) ||
+        !near_eq(narrow.font_scale, 2160.0f / 1616.0f) ||
+        !narrow.scale_draw_data)
+        return fail("narrow window must map X/Y independently and keep min scalar font scale");
+
+    // Extreme ratios clamp font_scale to [0.25, 4.0] without clipping axis scales.
+    const auto huge_up = vise::core::compute_overlay_scale_transform(3840u, 2160u, 640.0f, 360.0f);
+    const auto tiny_down = vise::core::compute_overlay_scale_transform(320u, 180u, 3200.0f, 1800.0f);
+    if (!near_eq(huge_up.scale_x, 6.0f) || !near_eq(huge_up.scale_y, 6.0f) ||
+        !near_eq(huge_up.font_scale, 4.0f) || !huge_up.scale_draw_data ||
+        !near_eq(tiny_down.scale_x, 0.1f) || !near_eq(tiny_down.scale_y, 0.1f) ||
+        !near_eq(tiny_down.font_scale, 0.25f) || !tiny_down.scale_draw_data)
+        return fail("font_scale clamp [0.25, 4.0] must not clip independent axis transforms");
+
+    // Degenerate / non-finite dimensions fall back safely to identity.
+    const auto zero_target = vise::core::compute_overlay_scale_transform(0u, 2160u, 1920.0f, 1080.0f);
+    const auto nan_disp = vise::core::compute_overlay_scale_transform(
+        3840u, 2160u, std::numeric_limits<float>::quiet_NaN(), 1080.0f);
+    const auto inf_disp = vise::core::compute_overlay_scale_transform(
+        3840u, 2160u, std::numeric_limits<float>::infinity(), 1080.0f);
+    if (zero_target.scale_draw_data || nan_disp.scale_draw_data || inf_disp.scale_draw_data ||
+        !near_eq(nan_disp.font_scale, 1.0f) || !near_eq(inf_disp.font_scale, 1.0f))
+        return fail("degenerate or non-finite overlay transform inputs must stay identity");
+
     std::printf("VISE DX12 swapchain edge policy: buffer-count, device-lost, "
-                "client clamp, and output-window retarget passed\n");
+                "client clamp, aspect-ratio scale, and output-window retarget passed\n");
+    return 0;
+}
+
+int test_game_atlas_upload_is_one_shot()
+{
+    using vise::core::Dx12ImGuiOverlay;
+    using vise::core::kMaxLiveCanvases;
+    Dx12ImGuiOverlay overlay;
+    if (overlay.upload_game_atlas(nullptr, 2u, 2u))
+        return fail("a null atlas must be rejected");
+    if (overlay.upload_game_atlas(nullptr, 0u, 2u) || overlay.create_canvas(2048u, 32u) != 0u)
+        return fail("a live canvas must still reject 2048");
+    std::vector<uint8_t> pixels(4u * 4u, 0x11u);
+    if (!overlay.upload_game_atlas(pixels.data(), 2u, 2u))
+        return fail("a 2x2 atlas must be stored");
+    pixels[0] = 0x22u;
+    if (!overlay.upload_game_atlas(pixels.data(), 2u, 2u) || overlay.game_atlas_stores() != 1u)
+        return fail("the same atlas size must not be copied again");
+    std::vector<uint8_t> bigger(4u * 3u * 2u, 0x33u);
+    if (!overlay.upload_game_atlas(bigger.data(), 3u, 2u) || overlay.game_atlas_stores() != 2u)
+        return fail("a new atlas size must replace the stored picture");
+    if (overlay.draw_game_atlas(0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f))
+        return fail("draw_game_atlas must wait for a frame");
+    if (overlay.draw_game_atlas(0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 0.0f, 1.2f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f))
+        return fail("UV outside 0..1 must be rejected");
+    for (std::size_t i = 0u; i < kMaxLiveCanvases; ++i) {
+        if (overlay.create_canvas(8u, 8u) == 0u)
+            return fail("the static atlas must not use a live canvas slot");
+    }
+    if (overlay.create_canvas(8u, 8u) != 0u)
+        return fail("the live canvas cap must still hold");
+    const auto bridge = vise::core::make_imgui_ui_draw_bridge();
+    if (bridge.draw_game_atlas == nullptr ||
+        bridge.size < offsetof(vise::core::ViseUiDrawBridge, draw_game_atlas) +
+                          sizeof(bridge.draw_game_atlas))
+        return fail("the UI bridge must publish draw_game_atlas");
+    if (bridge.draw_game_atlas(nullptr, 0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 0.0f, 1.0f, 1.0f,
+                               1.0f, 1.0f, 1.0f, 1.0f) != 0)
+        return fail("draw_game_atlas without an installed overlay must no-op");
+    std::printf("VISE game atlas overlay upload: one-shot store, UV reject, canvas cap passed\n");
     return 0;
 }
 
@@ -622,6 +732,8 @@ int run()
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
     return fail("VISE_HAS_IMGUI_OVERLAY is not enabled");
 #else
+    if (const int rc = test_game_atlas_upload_is_one_shot(); rc != 0)
+        return rc;
     if (const int rc = test_present_reentrancy(); rc != 0)
         return rc;
     if (const int rc = test_swapchain_edge_policy(); rc != 0)
@@ -819,7 +931,17 @@ int run()
             draw.create_canvas != nullptr && draw.update_canvas != nullptr &&
             draw.draw_canvas != nullptr && draw.destroy_canvas != nullptr;
         if (state.abi110_api_present && state.cpp_render_callbacks == 1u) {
+            const auto saved_clip = overlay.clip_depth();
+            // Case 1: accepted -> rejected -> pop keeps accepted outer clip.
             draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 320.0f, 200.0f);
+            draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 10.0f, -5.0f);
+            draw.pop_clip_rect(draw.ctx);
+            const auto after_rejected = overlay.clip_depth();
+            // Case 2: rejected -> accepted -> pop removes the newer accepted clip, not the rejection.
+            draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 10.0f, -5.0f);
+            draw.push_clip_rect(draw.ctx, 0.0f, 0.0f, 100.0f, 100.0f);
+            draw.pop_clip_rect(draw.ctx);
+            const auto after_reverse = overlay.clip_depth();
             draw.draw_rect_gradient(draw.ctx, 8.0f, 8.0f, 120.0f, 24.0f,
                                     1.0f, 1.0f, 1.0f, 1.0f,
                                     0.7f, 0.7f, 0.8f, 0.4f,
@@ -828,12 +950,25 @@ int run()
                                     0.3f, 0.14f, 0.34f, 1.0f,
                                     0.14f, 0.08f, 0.20f, 1.0f,
                                     VISE_GRADIENT_VERTICAL);
-            // Invalid / non-positive bounds must be safely ignored.
+            // Non-positive bounds and overflowing far corners must be safely ignored.
             draw.draw_rect_gradient(draw.ctx, 0.0f, 0.0f, 0.0f, -10.0f,
                                     1.0f, 1.0f, 1.0f, 1.0f,
                                     0.0f, 0.0f, 0.0f, 0.0f,
                                     VISE_GRADIENT_HORIZONTAL);
-            draw.pop_clip_rect(draw.ctx);
+            draw.draw_rect_gradient(draw.ctx, 3.0e38f, 0.0f, 1.0e38f, 10.0f,
+                                    1.0f, 1.0f, 1.0f, 1.0f,
+                                    0.0f, 0.0f, 0.0f, 0.0f,
+                                    VISE_GRADIENT_HORIZONTAL);
+            // Leave outer clip + earlier rejection pushed and verify restore_clip_depth unwinds cleanly.
+            overlay.restore_clip_depth(saved_clip);
+            const auto after_restore = overlay.clip_depth();
+            state.abi110_clip_isolated =
+                (after_rejected.pushed == saved_clip.pushed + 1 &&
+                 after_rejected.stack_depth == saved_clip.stack_depth + 1u &&
+                 after_reverse.pushed == saved_clip.pushed + 1 &&
+                 after_reverse.stack_depth == saved_clip.stack_depth + 2u &&
+                 after_restore.pushed == saved_clip.pushed &&
+                 after_restore.stack_depth == saved_clip.stack_depth);
 
             const uint32_t cid = draw.create_canvas(draw.ctx, 8u, 8u);
             std::vector<uint8_t> rgba(8u * 8u * 4u, 0xFFu);
@@ -841,10 +976,15 @@ int run()
             const int32_t drew = draw.draw_canvas(draw.ctx, cid, 16.0f, 84.0f, 24.0f, 24.0f,
                                                   1.0f, 1.0f, 1.0f, 1.0f);
             state.abi110_canvas_ok = (cid != 0u && upd == 1 && drew == 1);
-            draw.destroy_canvas(draw.ctx, cid);
+            // Keep canvas alive until frame 2 so frame 1 submits its uploaded SRV draw.
+            state.abi110_canvas_id = cid;
+        } else if (state.abi110_api_present && state.cpp_render_callbacks == 2u &&
+                   state.abi110_canvas_id != 0u) {
+            draw.destroy_canvas(draw.ctx, state.abi110_canvas_id);
             state.abi110_canvas_destroyed =
-                (draw.draw_canvas(draw.ctx, cid, 16.0f, 84.0f, 24.0f, 24.0f,
+                (draw.draw_canvas(draw.ctx, state.abi110_canvas_id, 16.0f, 84.0f, 24.0f, 24.0f,
                                   1.0f, 1.0f, 1.0f, 1.0f) == 0);
+            state.abi110_canvas_id = 0u;
         }
     });
 
@@ -1016,7 +1156,8 @@ int run()
                          semibold_on_disk ? 1 : 0);
             return fail("draw_text_px / measure_text_px sizes or weights are wrong");
         }
-        if (!state.abi110_api_present || !state.abi110_canvas_ok || !state.abi110_canvas_destroyed) {
+        if (!state.abi110_api_present || !state.abi110_canvas_ok || !state.abi110_canvas_destroyed ||
+            !state.abi110_clip_isolated) {
             return fail("ABI 1.10 draw_rect_gradient / clip / canvas public draw API failed");
         }
         if (!state.canvas_drew_frame2 ||

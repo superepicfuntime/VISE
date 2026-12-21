@@ -1,7 +1,10 @@
 #include <vicehook/main.h>
 #include <vise/compat/vicehook_bridge.h>
-#include <vise/compat/vicehook_v017.h>
+#include <vise/compat/keyboard_poll.hpp>
+#include <vise/compat/vicehook_v020.h>
+#include <vise/clothing_inventory.hpp>
 #include <vise/text_labels.hpp>
+#include <vise/timecycle_vars.hpp>
 #include "vh_audio.hpp"
 #include <vise/cash.hpp>
 #include <vise/game_ui.hpp>
@@ -43,7 +46,7 @@
 
 namespace {
 
-constexpr uint32_t kCompatHookVersion = 0x001100u;
+constexpr uint32_t kCompatHookVersion = 0x001400u;
 constexpr uint32_t kStoryBuild = 1794606036u;
 constexpr uint32_t kWalletPathset = 0x96F2DE61u;
 constexpr int64_t kStoryCashDelta = 250000;
@@ -113,6 +116,8 @@ struct ScriptRecord {
     vise_handle_t fiber_handle{};
     bool pending_spawn = true;
     bool unregister_requested = false;
+    // Set after register_script fails so bridge_tick does not retry every frame.
+    bool spawn_refused = false;
     void* running_fiber = nullptr;
 };
 
@@ -141,13 +146,7 @@ struct ViceHookRuntime {
     size_t key_event_count = 0;
     std::vector<std::string> queued_notifications;
     std::array<bool, 256> key_down_state{};
-    // GetAsyncKeyState fallback (GameInput runners that never post WM_KEY*).
-    // Permanently suppressed once any real Win32 WM_KEY* arrives via bridge_key.
-    bool wndproc_keyboard_active = false;
-    std::array<std::chrono::steady_clock::time_point, 256> key_poll_first_seen{};
-    std::array<std::chrono::steady_clock::time_point, 256> key_poll_since{};
-    std::array<std::chrono::steady_clock::time_point, 256> key_poll_repeat{};
-    std::array<uint8_t, 256> key_poll_armed{};
+    std::array<vise::compat::KeyboardPollState, 256> key_poll{};
     WORD pad_keys = 0;
     std::atomic<uint32_t> input_block_flags{0u};
     // Release-stored after the flag / blocked-key bit, so a reader that acquires
@@ -514,6 +513,30 @@ void submit_raster_frame(ViceHookRuntime& rt) noexcept
     }
 }
 
+void format_module_basename(HMODULE module, char* out, int cap) noexcept
+{
+    if (out == nullptr || cap <= 0)
+        return;
+    out[0] = '\0';
+    wchar_t wide[MAX_PATH]{};
+    const wchar_t* base = L"unknown";
+    const DWORD length = module != nullptr
+        ? GetModuleFileNameW(module, wide, static_cast<DWORD>(std::size(wide)))
+        : 0u;
+    if (length > 0u && length < std::size(wide)) {
+        base = wide;
+        for (const wchar_t* cursor = wide; *cursor != L'\0'; ++cursor) {
+            if (*cursor == L'\\' || *cursor == L'/')
+                base = cursor + 1;
+        }
+        if (*base == L'\0')
+            base = L"unknown";
+    }
+    const int wrote = WideCharToMultiByte(CP_UTF8, 0, base, -1, out, cap, nullptr, nullptr);
+    if (wrote <= 0)
+        std::snprintf(out, static_cast<std::size_t>(cap), "unknown");
+}
+
 void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
 {
     auto& rt = runtime();
@@ -534,6 +557,7 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     bool poll_pad = false;
     bool poll_kbd_fallback = false;
     std::vector<std::string> notifications;
+    std::vector<std::string> spawn_notes;
     {
         std::scoped_lock lock(rt.mutex);
         host = rt.host;
@@ -545,15 +569,12 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
             std::copy_n(rt.key_events.begin(), key_count, keys.begin());
             notifications.swap(rt.queued_notifications);
             poll_pad = !rt.key_handlers.empty();
-            poll_kbd_fallback = poll_pad && !rt.wndproc_keyboard_active;
+            poll_kbd_fallback = poll_pad;
         } else {
             rt.pad_keys = 0;
             if (services.live_game) {
                 rt.key_down_state.fill(false);
-                rt.key_poll_first_seen.fill({});
-                rt.key_poll_since.fill({});
-                rt.key_poll_repeat.fill({});
-                rt.key_poll_armed.fill(0);
+                rt.key_poll.fill({});
             }
         }
         rt.key_event_count = 0;
@@ -564,18 +585,45 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
                 to_cancel.push_back(std::move(rec));
                 it = rt.scripts.erase(it);
             } else {
-                if (rec->pending_spawn && rec->entry && host->register_script) {
+                if (rec->pending_spawn && !rec->spawn_refused && rec->entry &&
+                    host->register_script) {
                     vise_handle_t handle{};
-                    if (host->register_script(host->ctx, &script_fiber_trampoline,
-                                              rec.get(), &handle) == VISE_OK) {
+                    const vise_status_t status = host->register_script(
+                        host->ctx, &script_fiber_trampoline, rec.get(), &handle);
+                    if (status == VISE_OK) {
                         rec->fiber_handle = handle;
                         rec->pending_spawn = false;
+                    } else {
+                        rec->spawn_refused = true;
+                        char module_name[256]{};
+                        format_module_basename(rec->module, module_name, 256);
+                        std::uintptr_t entry_bits = 0;
+                        static_assert(sizeof(rec->entry) <= sizeof(entry_bits));
+                        std::memcpy(&entry_bits, &rec->entry, sizeof(rec->entry));
+                        const char* reason = vise_status_name(status);
+                        char line[512];
+                        const int wrote = std::snprintf(
+                            line, sizeof(line),
+                            "[ViceHook] scriptRegister failed for %s entry 0x%llx: %s%s",
+                            module_name,
+                            static_cast<unsigned long long>(entry_bits),
+                            reason != nullptr ? reason : "unknown",
+                            status == VISE_ERR_OUT_OF_MEMORY ? " (fiber pool full)" : "");
+                        if (wrote > 0) {
+                            try {
+                                spawn_notes.emplace_back(line);
+                            } catch (...) {
+                            }
+                        }
                     }
                 }
                 ++it;
             }
         }
     }
+
+    for (const auto& line : spawn_notes)
+        log_to_host(VISE_LOG_WARN, line);
 
     for (const auto& record : to_cancel) {
         if (host->unregister_script && vise_handle_valid(record->fiber_handle))
@@ -764,9 +812,6 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
 
 void poll_keyboard_fallback(ViceHookRuntime& rt, const std::array<bool, 256>& seen_wndproc) noexcept
 {
-    constexpr auto kFallbackGrace = std::chrono::milliseconds(25);
-    constexpr auto kRepeatDelay = std::chrono::milliseconds(400);
-    constexpr auto kRepeatEvery = std::chrono::milliseconds(33);
     const auto now = std::chrono::steady_clock::now();
 
     uint32_t mods = VISE_KEY_MOD_NONE;
@@ -777,63 +822,22 @@ void poll_keyboard_fallback(ViceHookRuntime& rt, const std::array<bool, 256>& se
     if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
         mods |= VISE_KEY_MOD_ALT;
 
-    // 0 = idle, 1 = rising, 2 = auto-repeat, 3 = falling. Handlers run after the lock drops.
-    std::array<uint8_t, 256> action{};
+    using Action = vise::compat::KeyboardPollAction;
+    std::array<Action, 256> action{};
     {
         std::scoped_lock lock(rt.mutex);
-        if (rt.wndproc_keyboard_active)
-            return;
-        for (uint32_t vk = 1u; vk <= 254u; ++vk) {
-            if (vk >= static_cast<uint32_t>(VK_LBUTTON) && vk <= static_cast<uint32_t>(VK_XBUTTON2))
-                continue;
-            if (seen_wndproc[vk])
-                continue;
+        for (uint32_t vk = VK_BACK; vk <= 254u; ++vk) {
             const bool down = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
-            const bool was = rt.key_down_state[vk];
-            if (down && !was) {
-                if (rt.key_poll_first_seen[vk].time_since_epoch().count() == 0) {
-                    rt.key_poll_first_seen[vk] = now;
-                    continue;
-                }
-                if ((now - rt.key_poll_first_seen[vk]) < kFallbackGrace)
-                    continue;
-                action[vk] = 1u;
-                rt.key_poll_first_seen[vk] = {};
-                rt.key_poll_since[vk] = now;
-                rt.key_poll_repeat[vk] = {};
-                rt.key_poll_armed[vk] = 1u;
-            } else if (down && was) {
-                if (rt.key_poll_armed[vk] == 0u) {
-                    rt.key_poll_since[vk] = now;
-                    rt.key_poll_repeat[vk] = {};
-                    rt.key_poll_armed[vk] = 1u;
-                }
-                const auto since = rt.key_poll_since[vk];
-                const auto last = rt.key_poll_repeat[vk];
-                const bool delay_met = (now - since) >= kRepeatDelay;
-                const bool interval_met = last.time_since_epoch().count() == 0 || (now - last) >= kRepeatEvery;
-                if (delay_met && interval_met) {
-                    action[vk] = 2u;
-                    rt.key_poll_repeat[vk] = now;
-                }
-            } else if (!down && was) {
-                action[vk] = 3u;
-                rt.key_poll_first_seen[vk] = {};
-                rt.key_poll_since[vk] = {};
-                rt.key_poll_repeat[vk] = {};
-                rt.key_poll_armed[vk] = 0u;
-            } else {
-                rt.key_poll_first_seen[vk] = {};
-            }
+            action[vk] = rt.key_poll[vk].update(now, down, rt.key_down_state[vk], seen_wndproc[vk]);
         }
     }
 
-    for (uint32_t vk = 1u; vk <= 254u; ++vk) {
-        if (action[vk] == 1u)
+    for (uint32_t vk = VK_BACK; vk <= 254u; ++vk) {
+        if (action[vk] == Action::press)
             dispatch_key(vk, 1, mods);
-        else if (action[vk] == 2u)
+        else if (action[vk] == Action::repeat)
             dispatch_key(vk, 1, mods | VISE_KEY_MOD_REPEAT);
-        else if (action[vk] == 3u)
+        else if (action[vk] == Action::release)
             dispatch_key(vk, 0, mods);
     }
 }
@@ -844,8 +848,6 @@ void VISE_CALL bridge_key(void*, uint32_t vk, int32_t down, uint32_t modifiers) 
     {
         std::scoped_lock lock(rt.mutex);
         if (rt.services.live_game) {
-            rt.wndproc_keyboard_active = true;
-            rt.key_poll_first_seen.fill({});
             if (rt.key_event_count < rt.key_events.size())
                 rt.key_events[rt.key_event_count++] = {vk, down, modifiers};
             return;
@@ -938,8 +940,8 @@ void VISE_CALL on_load(vise_vh_on_load_fn callback)
         log_to_host(VISE_LOG_ERROR, "[ViceHook] ViceHookOnLoad faulted");
 }
 
-// Game/runner polls only. Plugin and VISE Menu imports are not patched, so they
-// never enter this callback.
+// Host-exe polls only. Plugin, native mod and VISE Menu imports are not patched,
+// so they never enter this callback.
 bool game_hides_polled_key(int vk) noexcept
 {
     if (vk <= 0 || vk >= 256)
@@ -1265,7 +1267,7 @@ int probe_hook_feature(const char* name) noexcept
         return -1;
     static constexpr const char* exports[] = {
 #define VH_EXPORT(symbol, since) #symbol,
-#include "../exports0170.inc"
+#include "../exports0200.inc"
 #undef VH_EXPORT
     };
     if (!name_is(name, exports, std::size(exports)))
@@ -1356,7 +1358,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
         return VISE_ERR_ABI_MISMATCH;
 
     static constexpr char kName[] = "vise-compat-vicehook";
-    static constexpr char kVersion[] = "0.17.0-compat";
+    static constexpr char kVersion[] = "0.20.0-compat";
     static constexpr char kAuthor[] = "VISE";
 
     info->size = sizeof(vise_plugin_info_v1);
@@ -1414,6 +1416,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
             if (!rec->unregister_requested) {
                 rec->fiber_handle = {};
                 rec->pending_spawn = true;
+                rec->spawn_refused = false;
                 rec->running_fiber = nullptr;
             }
         }
@@ -1467,18 +1470,15 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     for (auto& rec : rt.scripts) {
         rec->fiber_handle = {};
         rec->pending_spawn = true;
+        rec->spawn_refused = false;
         rec->running_fiber = nullptr;
     }
     rt.keyboard_block_armed_ms.store(0u, std::memory_order_relaxed);
     if (rt.input_block_flags.exchange(0u, std::memory_order_acq_rel) & VH_BLOCK_PAD_NAV)
         vise::compat::block_vicehook_pad_navigation(false);
     rt.overlay.clear_all();
-    rt.wndproc_keyboard_active = false;
     rt.key_down_state.fill(false);
-    rt.key_poll_first_seen.fill({});
-    rt.key_poll_since.fill({});
-    rt.key_poll_repeat.fill({});
-    rt.key_poll_armed.fill(0);
+    rt.key_poll.fill({});
     rt.key_event_count = 0;
     rt.pad_keys = 0;
     rt.queued_notifications.clear();
@@ -1558,6 +1558,8 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
         rt.services.native_watch_tap = nullptr;
     if (services->size < offsetof(vise_vh_compat_services_v1, set_game_image) + sizeof(rt.services.set_game_image))
         rt.services.set_game_image = nullptr;
+    if (services->size < offsetof(vise_vh_compat_services_v1, get_anim_pose_api) + sizeof(rt.services.get_anim_pose_api))
+        rt.services.get_anim_pose_api = nullptr;
     rt.services.layer = {};
     rt.services.log_path = {};
     rt.services.patterns = {};
@@ -2642,7 +2644,7 @@ VH_API int getPatterns(char* out, int cap)
 
 VH_API int getHookBuild(char* out, int cap)
 {
-    return copy_text("0.17.0 dev " VISE_VH_REVISION " (VISE)", out, cap);
+    return copy_text("0.20.0 dev " VISE_VH_REVISION " (VISE)", out, cap);
 }
 
 VH_API void pluginsReload(void)

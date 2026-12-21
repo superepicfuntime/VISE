@@ -18,10 +18,14 @@ add_library(vise_offline_core STATIC
     src/game_ui.cpp
     src/map_rows.cpp
     src/game_watchdog.cpp
+    src/qol_worker.cpp
     src/frag_breaking.cpp
     src/gps_route.cpp
     src/cash.cpp
     src/clothing_inventory.cpp
+    src/native_items.cpp
+    src/native_store.cpp
+    src/native_counter.cpp
     src/save_blob.cpp
     src/story_flow.cpp
     src/hud_hint.cpp
@@ -29,10 +33,12 @@ add_library(vise_offline_core STATIC
     src/interaction_text.cpp
     src/item_give.cpp
     src/item_catalog.cpp
+    src/weapon_register.cpp
     src/outfit_collections.cpp
     src/model_outfits.cpp
     src/outfit_items.cpp
     src/vehicle_create.cpp
+    src/vehicle_mod_shop.cpp
     src/timecycle_vars.cpp
     src/inline_hook.cpp
     src/jump_hook.cpp
@@ -51,8 +57,10 @@ add_library(vise_offline_core STATIC
     src/profile.cpp
     src/spawn_intercept.cpp
     src/subtitle.cpp
+    src/social_feed.cpp
     src/text_labels.cpp
     src/text_messages.cpp
+    src/phone_comms.cpp
     src/thread_suspend.cpp
     "${PROJECT_SOURCE_DIR}/compat/scripthookvi/src/shvi_bridge.cpp"
 )
@@ -157,6 +165,7 @@ if(WIN32 AND (VISE_BUILD_ADAPTERS OR (VISE_BUILD_HOSTS AND VISE_BUILD_PLUGINS)))
         vise::offline_core
         vise::compat_vicehook_headers
         vise::luau_host_api
+        winhttp
     )
     if(VISE_ENABLE_IMGUI_OVERLAY)
         target_link_libraries(vise_core_dll PRIVATE vise::dx12_overlay)

@@ -164,6 +164,16 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x4C5842414E4B3031",
         "signature": "u32->i64",
     },
+    "VISE::_BANK_CREDIT": {
+        "name": "VISE::_BANK_CREDIT",
+        "hash": "0x56495345424B4352",
+        "signature": "i64->i64",
+    },
+    "VISE::_BANK_ROOM": {
+        "name": "VISE::_BANK_ROOM",
+        "hash": "0x56495345424B524D",
+        "signature": "->i64",
+    },
     "VISE::_FLOW_RUN": {
         "name": "VISE::_FLOW_RUN",
         "hash": "0x5649534553544F01",
@@ -238,6 +248,199 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "name": "VISE::_WARDROBE_ADD_ITEM",
         "hash": "0x5649534557524441",
         "signature": "h,u32,u32->b",
+    },
+    # Clothing, wardrobe, and store natives. Signatures and hashes match
+    # scripts/validate-luau-scripts.py. Behavior is documented in
+    # docs/native-wardrobe-store.md.
+    "VISE::_ITEM_INFO_FIND": {
+        "name": "VISE::_ITEM_INFO_FIND",
+        "hash": "0x564953454954464E",
+        "signature": "u64->u64",  # address of the item record, 0 when the game has none
+    },
+    "VISE::_ITEM_INFO_COUNT": {
+        "name": "VISE::_ITEM_INFO_COUNT",
+        "hash": "0x5649534549544354",
+        "signature": "->u32",  # number of item records
+    },
+    "VISE::_ITEM_INFO_HASH_AT": {
+        "name": "VISE::_ITEM_INFO_HASH_AT",
+        "hash": "0x5649534549544841",
+        "signature": "u32->u32",  # item hash at a sorted index
+    },
+    "VISE::_GAME_IMAGE_BASE": {
+        "name": "VISE::_GAME_IMAGE_BASE",
+        "hash": "0x5649534547424153",
+        "signature": "->u64",  # load address of the game executable
+    },
+    "VISE::_ITEM_INFO_ADD": {
+        "name": "VISE::_ITEM_INFO_ADD",
+        "hash": "0x5649534549494144",
+        "signature": "u64,u64->i32",  # item, template -> 1 when the cloned record is ready
+    },
+    "VISE::_WARDROBE_GRANT": {
+        "name": "VISE::_WARDROBE_GRANT",
+        "hash": "0x5649534557475254",
+        "signature": "u64,u64,u64->i32",  # item, slot, mode -> 0 added, 1 owned, negative refused
+    },
+    "VISE::_WARDROBE_GRANT_V": {
+        "name": "VISE::_WARDROBE_GRANT_V",
+        "hash": "0x5649534557475256",
+        "signature": "u64,u64,u64,u64->i32",  # item, slot, mode, variant
+    },
+    "VISE::_ITEM_INFO_PRELOAD": {
+        "name": "VISE::_ITEM_INFO_PRELOAD",
+        "hash": "0x5649534549505245",
+        "signature": "u64,u64->i32",  # item, template -> register before the next save load
+    },
+    "VISE::_WARDROBE_SLOT_OF": {
+        "name": "VISE::_WARDROBE_SLOT_OF",
+        "hash": "0x5649534557534C54",
+        "signature": "u64->u32",  # slot hash of an owned item, 0 when none
+    },
+    "VISE::_ITEM_SET_ADD_LIKE": {
+        "name": "VISE::_ITEM_SET_ADD_LIKE",
+        "hash": "0x564953455341444C",
+        "signature": "u64,u64->i32",  # item, template -> lists changed
+    },
+    "VISE::_ITEM_SET_ADD_SECTION": {
+        "name": "VISE::_ITEM_SET_ADD_SECTION",
+        "hash": "0x5649534553414453",
+        "signature": "u64,u64,u64,u64->i32",  # parent, new key, template key, item
+    },
+    "VISE::_TEXT_SET": {
+        "name": "VISE::_TEXT_SET",
+        "hash": "0x5649534554585354",
+        "signature": "u64,buf->i32",  # text hash, words
+    },
+    "VISE::_ITEM_SET_NAME": {
+        "name": "VISE::_ITEM_SET_NAME",
+        "hash": "0x56495345494E414D",
+        "signature": "u64,buf->i32",  # item, words
+    },
+    "VISE::_STORE_ITEM_ADD": {
+        "name": "VISE::_STORE_ITEM_ADD",
+        "hash": "0x5649534553544941",
+        "signature": "u64,u64,u64->i32",  # item, cash price, template
+    },
+    "VISE::_ITEM_SET_ADD_TO_NODE": {
+        "name": "VISE::_ITEM_SET_ADD_TO_NODE",
+        "hash": "0x564953455341544E",
+        "signature": "u64,u64->i32",  # node key, item
+    },
+    "VISE::_STORE_ITEM_INFO": {
+        "name": "VISE::_STORE_ITEM_INFO",
+        "hash": "0x5649534553544946",
+        "signature": "u64->i32",  # diagnostics for an item on sale
+    },
+    "VISE::_STORE_OPEN_SECTION": {
+        "name": "VISE::_STORE_OPEN_SECTION",
+        "hash": "0x564953454F50534E",
+        "signature": "u64,u64->i32",  # node key, seconds
+    },
+    "VISE::_STORE_KIT_LOADED": {
+        "name": "VISE::_STORE_KIT_LOADED",
+        "hash": "0x56495345534B4954",
+        "signature": "u64->i32",  # 1 when the item's clothing kit is loaded
+    },
+    "VISE::_STORE_RACKS_WATCH": {
+        "name": "VISE::_STORE_RACKS_WATCH",
+        "hash": "0x56495345524B5754",
+        "signature": "->i32",  # start recording clothing store racks
+    },
+    "VISE::_STORE_COUNTER_OPEN": {
+        "name": "VISE::_STORE_COUNTER_OPEN",
+        "hash": "0x56495345434E5452",
+        "signature": "f32,f32,f32,f32->i32",  # x, y, z, max distance
+    },
+    "VISE::_PHONE_NOTIFY": {
+        "name": "VISE::_PHONE_NOTIFY",
+        "hash": "0x5649534550484E31",
+        "signature": "u32,buf,buf,buf,u32->u32",  # transient phone notification
+    },
+    "VISE::_SMS_SEND": {
+        "name": "VISE::_SMS_SEND",
+        "hash": "0x56495345534D5331",
+        "signature": "u32,buf,i32,u32->u32",  # append transient sms message
+    },
+    "VISE::_SMS_SET_REPLIES": {
+        "name": "VISE::_SMS_SET_REPLIES",
+        "hash": "0x56495345534D5332",
+        "signature": "u32,buf->i32",  # set text-back reply options
+    },
+    "VISE::_SMS_POLL_REPLY": {
+        "name": "VISE::_SMS_POLL_REPLY",
+        "hash": "0x56495345534D5333",
+        "signature": "u32,i32->i32,u32",  # poll player sms reply choice
+    },
+    "VISE::_SMS_CLEAR_THREAD": {
+        "name": "VISE::_SMS_CLEAR_THREAD",
+        "hash": "0x56495345534D5330",
+        "signature": "u32->b",  # clear transient sms thread
+    },
+    "VISE::_PHONE_INCOMING_CALL": {
+        "name": "VISE::_PHONE_INCOMING_CALL",
+        "hash": "0x5649534550484331",
+        "signature": "u32,buf,buf,u32->u32",  # trigger incoming phone call
+    },
+    "VISE::_PHONE_CALL_STATE": {
+        "name": "VISE::_PHONE_CALL_STATE",
+        "hash": "0x5649534550484332",
+        "signature": "i32->u32,u32,u32",  # query/transition call phase
+    },
+    "VISE::_PHONE_END_CALL": {
+        "name": "VISE::_PHONE_END_CALL",
+        "hash": "0x5649534550484330",
+        "signature": "u32->b",  # end active or ringing phone call
+    },
+    "VISE::_SOCIAL_REGISTER_PROFILE": {
+        "name": "VISE::_SOCIAL_REGISTER_PROFILE",
+        "hash": "0x56495345534F4331",
+        "signature": "buf,buf,buf,u64,u32,u32,u32,u32,u32->u32",
+    },
+    "VISE::_SOCIAL_ADD_POST": {
+        "name": "VISE::_SOCIAL_ADD_POST",
+        "hash": "0x56495345534F4332",
+        "signature": "u32,u64,buf,buf,buf,u32,u32,buf->u32",
+    },
+    "VISE::_SOCIAL_ADD_COMMENT": {
+        "name": "VISE::_SOCIAL_ADD_COMMENT",
+        "hash": "0x56495345534F4333",
+        "signature": "u32,u32,buf,buf,buf,u32->u32",
+    },
+    "VISE::_SOCIAL_SET_LIKE": {
+        "name": "VISE::_SOCIAL_SET_LIKE",
+        "hash": "0x56495345534F4334",
+        "signature": "u32,u32,b->i32",
+    },
+    "VISE::_SOCIAL_POLL_EVENT": {
+        "name": "VISE::_SOCIAL_POLL_EVENT",
+        "hash": "0x56495345534F4335",
+        "signature": "->u32,u32,u32",
+    },
+    "VISE::_SOCIAL_CLEAR": {
+        "name": "VISE::_SOCIAL_CLEAR",
+        "hash": "0x56495345534F4336",
+        "signature": "->b",
+    },
+    "VISE::_SOCIAL_SNAPSHOT": {
+        "name": "VISE::_SOCIAL_SNAPSHOT",
+        "hash": "0x56495345534F4337",
+        "signature": "buf,i32->i32",
+    },
+    "VISE::_SOCIAL_REMOVE": {
+        "name": "VISE::_SOCIAL_REMOVE",
+        "hash": "0x56495345534F4338",
+        "signature": "u32,u32->b",
+    },
+    "VISE::_SOCIAL_SET_IMAGE": {
+        "name": "VISE::_SOCIAL_SET_IMAGE",
+        "hash": "0x56495345534F4339",
+        "signature": "u32,u64,f32,f32,f32,f32->b",
+    },
+    "VISE::_SOCIAL_SET_INTERACT": {
+        "name": "VISE::_SOCIAL_SET_INTERACT",
+        "hash": "0x56495345534F4341",
+        "signature": "u32,buf->b",
     },
 }
 VISE_BUILTIN_BY_HASH: dict[str, dict[str, str]] = {

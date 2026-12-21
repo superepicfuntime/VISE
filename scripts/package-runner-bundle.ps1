@@ -265,11 +265,14 @@ $viseIniText = @(
     'game_tick = frame'
     'log_level = info'
     'enable_luau_watch = true'
+    '# Optional QoL: set either to true to enable.'
+    'hide_cursor = false'
+    'auto_skip_intro = false'
 ) -join "`n"
 $viseIniText += "`n"
 if ($Kelvaroq) {
     # These are normally added by Install-VISE.cmd.
-    $viseIniText += "enable_overlay = true`n`n[luau]`nmax_scripts = 32`n"
+    $viseIniText += "enable_overlay = true`n`n[luau]`nmax_scripts = 64`n"
 }
 $viseIniBytes = $Utf8NoBom.GetBytes($viseIniText)
 
@@ -718,6 +721,9 @@ $preservedUserFiles = @(
     'plugins/vise-mnk.ini',
     'plugins/locales/'
 )
+$features = @(
+    'packages'
+)
 $bundledPluginsJson = if ($bundledPlugins.Count -gt 0) {
     '[' + (($bundledPlugins | ForEach-Object { '"' + $_ + '"' }) -join ', ') + ']'
 } else {
@@ -729,6 +735,11 @@ $compatLibrariesJson = if ($compatLibraries.Count -gt 0) {
     '[]'
 }
 $preservedUserFilesJson = '[' + (($preservedUserFiles | ForEach-Object { '"' + $_ + '"' }) -join ', ') + ']'
+$featuresJson = if ($features.Count -gt 0) {
+    '[' + (($features | ForEach-Object { '"' + $_ + '"' }) -join ', ') + ']'
+} else {
+    '[]'
+}
 $bundleManifestText = @(
     '{'
     '  "schema": "vise.bundle_manifest.v1",'
@@ -736,7 +747,8 @@ $bundleManifestText = @(
     '  "platform": "windows-x64",'
     '  "target_build": "1.0.2.1",'
     '  "abi": "1.1",'
-    '  "vicehook_abi": "0.17.0",'
+    '  "vicehook_abi": "0.20.0",'
+    "  `"features`": $featuresJson,"
     if ($Kelvaroq) {
         '  "entry_hook": "vise_kelvaroq_hook.dll",'
         '  "entry_export": "kelvaroq_on_title_mapped",'

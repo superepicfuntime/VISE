@@ -89,6 +89,26 @@
           "default": false,
           "description": "For debugging plugins only: stops the game's own watchdog, which otherwise ends the game after 30 s without progress. A real hang then lasts until the game is closed."
         },
+        "hide_cursor": {
+          "type": "boolean",
+          "default": false,
+          "description": "Hides the OS mouse cursor over the game window while a controller is active (XInput, SDL3, or WinMM HID) and restores it on mouse or keyboard input."
+        },
+        "auto_skip_intro": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically dismisses the startup title screen for both controller and keyboard players, including while the game window is unfocused in the background."
+        },
+        "update_reminder": {
+          "type": "boolean",
+          "default": true,
+          "description": "When true, and enable_overlay is true, check GitHub once for a newer VISE release and show a faint bottom-right Outdated VISE watermark. When false, no request is made. Alias: check_updates."
+        },
+        "check_updates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Alias of update_reminder."
+        },
         "text_label_max_overrides": {
           "type": "integer",
           "minimum": 1,
@@ -127,9 +147,9 @@
         "max_scripts": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 64,
-          "default": 32,
-          "description": "Maximum number of watched .luau scripts loaded concurrently (clamped to 1..64)."
+          "maximum": 256,
+          "default": 64,
+          "description": "Maximum number of watched .luau scripts loaded concurrently (clamped to 1..256)."
         },
         "max_source_bytes": {
           "type": "integer",
@@ -162,9 +182,9 @@
         "max_scripts": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 64,
-          "default": 32,
-          "description": "Maximum number of watched .luau scripts loaded concurrently (clamped to 1..64)."
+          "maximum": 256,
+          "default": 64,
+          "description": "Maximum number of watched .luau scripts loaded concurrently (clamped to 1..256)."
         },
         "max_source_bytes": {
           "type": "integer",

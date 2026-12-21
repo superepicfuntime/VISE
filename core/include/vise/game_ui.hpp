@@ -294,6 +294,16 @@ typedef struct vise_gameui_phone_contact_event_v1 {
     uint32_t call_id;          /* armed UiCallScreen id, or 0 */
 } vise_gameui_phone_contact_event_v1;
 
+/* Read-only snapshot of prompt hashes recently observed on the title's
+ * prompt manager (see prompt_stack_snapshot). */
+typedef struct vise_gameui_prompt_stack_v1 {
+    uint32_t size;        /* Must be sizeof(vise_gameui_prompt_stack_v1) */
+    uint32_t count;       /* Unique hashes valid in hashes[0..count) (0..16) */
+    uint32_t truncated;   /* Non-zero if more than 16 unique hashes were seen */
+    uint32_t reserved;
+    uint32_t hashes[16];
+} vise_gameui_prompt_stack_v1;
+
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
     uint32_t size;
@@ -392,8 +402,9 @@ typedef struct vise_gameui_api_v1 {
 
     /* Home-grid apps require a nonzero icon key. app_add allocates a synthetic
      * id and inserts the tile during the title's grid fill (up to 32 custom
-     * apps; when more custom apps are registered than fit in the home grid's
-     * free slots, VISE automatically pages them with a "Next Page (2/N)" tile).
+     * apps; the custom apps that don't fit in the home grid's free slots go on
+     * more home pages, turned with Down on the grid's bottom row and Up on
+     * its top row).
      * When the home is closed, it returns VISE_ERR_UNAVAILABLE with the queued
      * id in out_id. wallpaper_set keeps the key and re-applies it at each phone
      * open. A call before the home object exists still returns VISE_OK once the
@@ -525,7 +536,8 @@ typedef struct vise_gameui_api_v1 {
      * when it unloads. NOT_FOUND: no set by that key; INVALID_ARG: a zero
      * key, or one of VISE's own pictures; OUT_OF_MEMORY: no hold is free, or
      * the game has no room for another single picture (nothing is held);
-     * NOT_SUPPORTED: the dictionary loader did not match this build;
+     * NOT_SUPPORTED: the loader did not match this build (also for a key that
+     * is no dictionary when only the single pictures' part did not);
      * UNAVAILABLE: off the game thread, or VISE is unloading; INTERNAL: a game
      * call failed, texture sets are off until the game restarts. */
     vise_status_t (VISE_CALL* texture_set_request)(void* ctx, uint64_t set_key, int32_t* out_loaded);
@@ -633,7 +645,8 @@ typedef struct vise_gameui_api_v1 {
      * back too. NOT_FOUND for a label not watched, NOT_SUPPORTED when the
      * bytes are no bools (a repeat request keeps the rows already forced),
      * INTERNAL when a write or notify failed, UNAVAILABLE off the game's
-     * script thread. */
+     * script thread. on = 2: the first row only, the section's field reads 0
+     * (its header hidden); a repeat request may switch between 1 and 2. */
     vise_status_t (VISE_CALL* phone_label_rows)(void* ctx, uint32_t hash, int32_t on);
     /* Replace the buttons while retaining the caller's page handle. */
     vise_status_t (VISE_CALL* page_update_buttons)(
@@ -796,7 +809,10 @@ typedef struct vise_gameui_api_v1 {
      * chars). Claiming while the phone home is closed returns
      * VISE_ERR_UNAVAILABLE. Releasing with a non-zero token that does not match
      * the active overlay returns VISE_ERR_NOT_FOUND; token 0 releases any active
-     * overlay, and releasing while already idle returns VISE_OK. Active overlay
+     * overlay, and releasing while already idle returns VISE_OK; after a launch,
+     * such a release under the id of the app that launch opened lets the home's
+     * pages turn again (an app that shows no screen of its own says it is done
+     * this way). Active overlay
      * state is automatically cleared (and home_change_generation incremented) on
      * phone unregister/close, new home registration, home-grid clear/fill, and
      * core restart. */
@@ -857,6 +873,16 @@ typedef struct vise_gameui_api_v1 {
      * a watch is game-wide. */
     vise_status_t (VISE_CALL* phone_select_watch)(void* ctx, uint32_t hash, int32_t on);
     vise_status_t (VISE_CALL* phone_select_poll)(void* ctx, uint32_t hash, uint32_t* out_count);
+
+    /* Check size before use. prompt_stack_snapshot() fills a read-only snapshot
+     * of unique prompt hashes observed on the title's prompt manager within the
+     * last `window_ms` milliseconds (window_ms 0 defaults to 250 ms; clamped to
+     * 5000 ms). Plugins drawing custom rows alongside the camera-menu column can
+     * inspect this instead of installing competing hooks on register_prompt.
+     * Returns VISE_ERR_NOT_SUPPORTED when prompt-stack observation is unavailable
+     * on the active build, or VISE_ERR_INVALID_ARG for null/undersized output. */
+    vise_status_t (VISE_CALL* prompt_stack_snapshot)(
+        void* ctx, uint32_t window_ms, vise_gameui_prompt_stack_v1* out_stack);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

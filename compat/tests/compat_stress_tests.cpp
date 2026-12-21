@@ -30,6 +30,8 @@ int test_vicehook_p0();
 int test_vicehook_0142_parity();
 int test_vicehook_0150();
 int test_vicehook_overlay_layer();
+int test_vicehook_keyboard_search();
+int test_vicehook_keyboard_imports();
 #endif
 
 namespace {
@@ -915,7 +917,7 @@ void vh_natives_overlay_fiber()
     auto& c = g_vh_native_ctx;
 
     // 1. Metadata & nativeExists checks.
-    if (getGameVersion() != 1794606036u || getHookVersion() != 0x001100u ||
+    if (getGameVersion() != 1794606036u || getHookVersion() != 0x001400u ||
         getGameBase() != c.expected_base) {
         c.failure = "ViceHook metadata getters mismatch";
         WAIT(0);
@@ -1137,6 +1139,14 @@ int main(int argc, char** argv)
             return rc;
     }
 #ifdef _WIN32
+    if (scenario == "all" || scenario == "vicehook_keyboard_imports") {
+        if (int rc = test_vicehook_keyboard_imports(); rc != 0)
+            return rc;
+    }
+    if (scenario == "all" || scenario == "vicehook_keyboard_search") {
+        if (int rc = test_vicehook_keyboard_search(); rc != 0)
+            return rc;
+    }
     if (scenario == "all" || scenario == "vicehook_fibers") {
         if (int rc = test_vicehook_fibers_stress(); rc != 0)
             return rc;

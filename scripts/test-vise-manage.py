@@ -354,6 +354,24 @@ class ViseManageTests(unittest.TestCase):
         # A likely typo points at the key.
         self.assertEqual(mod.INI_KEY_ALIAS_HINTS.get("tick_mode"), "game_tick")
 
+    def test_qol_config_is_opt_in(self) -> None:
+        spec = importlib.util.spec_from_file_location("vise_manage_qol", str(CLI_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["vise_manage_qol"] = mod
+        spec.loader.exec_module(mod)
+
+        for text in ("[vise]\n", mod.DEFAULT_VISE_INI):
+            parsed = mod.parse_vise_ini_text(text)
+            self.assertTrue(parsed.ok, parsed.errors)
+            self.assertFalse(parsed.config["hide_cursor"])
+            self.assertFalse(parsed.config["auto_skip_intro"])
+        for key in ("hide_cursor", "auto_skip_intro"):
+            self.assertIn(f"{key} = false", mod.DEFAULT_VISE_INI)
+            parsed = mod.parse_vise_ini_text(f"[vise]\n{key} = true\n")
+            self.assertTrue(parsed.ok, parsed.errors)
+            self.assertTrue(parsed.config[key])
+
     def test_text_label_limits_in_vise_ini(self) -> None:
         spec = importlib.util.spec_from_file_location("vise_manage_text_labels", str(CLI_PATH))
         assert spec is not None and spec.loader is not None
@@ -798,7 +816,7 @@ class ViseManageTests(unittest.TestCase):
             # Verify the new defaults on a fresh install.
             ini_text = (target / "vise.ini").read_text(encoding="utf-8")
             self.assertIn("enable_overlay = true", ini_text)
-            self.assertIn("max_scripts = 32", ini_text)
+            self.assertIn("max_scripts = 64", ini_text)
 
             # Verify user saves & runner config untouched
             self.assertEqual(save_file.read_bytes(), save_payload)
@@ -834,7 +852,7 @@ class ViseManageTests(unittest.TestCase):
             forced_ini = (target / "vise.ini").read_text(encoding="utf-8")
             self.assertIn("tick_hz = 60", forced_ini)
             self.assertIn("enable_overlay = true", forced_ini)
-            self.assertIn("max_scripts = 32", forced_ini)
+            self.assertIn("max_scripts = 64", forced_ini)
             self.assertEqual(save_file.read_bytes(), save_payload)
 
     def test_install_linux_tar_gz_and_directory_bundle(self) -> None:
@@ -1628,7 +1646,7 @@ class ViseManageTests(unittest.TestCase):
             self.assertNotIn("VISE.ini", {p.name for p in target.iterdir()})
             ini_text = (target / "vise.ini").read_text(encoding="utf-8")
             self.assertIn("enable_overlay = true", ini_text)
-            self.assertIn("max_scripts = 32", ini_text)
+            self.assertIn("max_scripts = 64", ini_text)
 
             # Customize vise.ini and re-install without --force-config -> preserved
             custom_ini = "[vise]\ntick_hz = 120\nenable_overlay = false\n"
@@ -1655,7 +1673,7 @@ class ViseManageTests(unittest.TestCase):
             forced_ini = (target / "vise.ini").read_text(encoding="utf-8")
             self.assertIn("tick_hz = 60", forced_ini)
             self.assertIn("enable_overlay = true", forced_ini)
-            self.assertIn("max_scripts = 32", forced_ini)
+            self.assertIn("max_scripts = 64", forced_ini)
 
     def test_lookup_protagonist_and_landmark_kinds(self) -> None:
         res_prot = run_cli("lookup", "jason", "--kind", "protagonist", "--json")
@@ -1793,11 +1811,12 @@ class ViseManageTests(unittest.TestCase):
                 any(c["id"] == "manifest.integrity" and c["status"] == "ok" for c in rep_ok["checks"])
             )
 
-            # Modify one installed file, delete another, and exceed 128 entries in scripts/
+            # Modify one installed file, delete another, and exceed the default
+            # directory limit (max_scripts 64 * 4 = 256).
             (target / "scripts" / "vise_trainer.luau").write_text("-- modified\n", encoding="utf-8")
             (target / "plugins" / "vise-menu.asi").unlink()
-            for idx in range(129):
-                (target / "scripts" / f"extra_{idx:02d}.txt").write_text("x", encoding="utf-8")
+            for idx in range(257):
+                (target / "scripts" / f"extra_{idx:03d}.txt").write_text("x", encoding="utf-8")
 
             res_warn = run_cli("doctor", "--target", str(target), "--json")
             self.assertEqual(res_warn.returncode, 0, res_warn.stdout + res_warn.stderr)
@@ -1808,7 +1827,7 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(checks_by_id["manifest.modified"]["status"], "warn")
             self.assertEqual(checks_by_id["manifest.missing"]["status"], "warn")
             self.assertEqual(checks_by_id["scripts.directory_limit"]["status"], "warn")
-            self.assertIn("128", checks_by_id["scripts.directory_limit"]["message"])
+            self.assertIn("256", checks_by_id["scripts.directory_limit"]["message"])
 
     def test_toggle_item_already_enabled_and_already_disabled_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1976,7 +1995,7 @@ class ViseManageTests(unittest.TestCase):
             checks_bad = {c["id"]: c for c in doc_bad["checks"]}
             self.assertEqual(checks_bad["config.vise_ini"]["status"], "error")
             self.assertEqual(checks_bad["config.luau_limit_clamped.max_scripts"]["status"], "warn")
-            self.assertIn("clamped to 64", checks_bad["config.luau_limit_clamped.max_scripts"]["message"])
+            self.assertIn("clamped to 256", checks_bad["config.luau_limit_clamped.max_scripts"]["message"])
 
     def test_doctor_warns_when_the_game_watchdog_is_stopped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2028,7 +2047,7 @@ class ViseManageTests(unittest.TestCase):
             # Configure all three Luau limits outside vise-luau clamp bounds.
             (target / "vise.ini").write_text(
                 "[vise]\n"
-                "max_scripts = 128\n"
+                "max_scripts = 512\n"
                 "max_source_bytes = 1024\n"
                 "max_storage_bytes = 2097152\n"
                 "max_memory_bytes = 1073741824\n",
@@ -2039,14 +2058,14 @@ class ViseManageTests(unittest.TestCase):
             report = json.loads(res.stdout)
             checks = {c["id"]: c for c in report["checks"]}
             self.assertEqual(checks["config.luau_limit_clamped.max_scripts"]["status"], "warn")
-            self.assertIn("64", checks["config.luau_limit_clamped.max_scripts"]["message"])
+            self.assertIn("256", checks["config.luau_limit_clamped.max_scripts"]["message"])
             self.assertEqual(checks["config.luau_limit_clamped.max_source_bytes"]["status"], "warn")
             self.assertIn("4096", checks["config.luau_limit_clamped.max_source_bytes"]["message"])
             self.assertEqual(checks["config.luau_limit_clamped.max_storage_bytes"]["status"], "warn")
             self.assertIn("1048576", checks["config.luau_limit_clamped.max_storage_bytes"]["message"])
 
             clamped = {item["key"]: item for item in report["config"]["clamped_limits"]}
-            self.assertEqual(clamped["max_scripts"]["clamped"], 64)
+            self.assertEqual(clamped["max_scripts"]["clamped"], 256)
             self.assertEqual(clamped["max_source_bytes"]["clamped"], 4096)
             self.assertEqual(clamped["max_storage_bytes"]["clamped"], 1048576)
             self.assertEqual(checks["config.luau_limit_clamped.max_memory_bytes"]["status"], "warn")
@@ -3382,7 +3401,7 @@ local api = require( --[[ shared API ]] "api")
             parsed = mod.parse_vise_ini_text(safe)
             self.assertTrue(parsed.ok, parsed.errors)
             self.assertIs(parsed.config["enable_overlay"], True)
-            self.assertEqual(parsed.config["max_scripts"], 32)
+            self.assertEqual(parsed.config["max_scripts"], 64)
             self.assertEqual(parsed.duplicate_keys, [])
             self.assertEqual(safe.lower().count("enable_overlay"), 1)
 
@@ -3452,7 +3471,7 @@ local api = require( --[[ shared API ]] "api")
             self.assertEqual(rep_ign["status"], "warnings")
             self.assertTrue(rep_ign["config"]["ok"])
             self.assertEqual(rep_ign["config"]["values"]["tick_hz"], 60)
-            self.assertEqual(rep_ign["config"]["values"]["max_scripts"], 32)
+            self.assertEqual(rep_ign["config"]["values"]["max_scripts"], 64)
             fixes = {
                 c["id"].rsplit(".", 1)[-1]: c["fix"]
                 for c in rep_ign["checks"]
@@ -4608,6 +4627,73 @@ local api = require( --[[ shared API ]] "api")
                     self.assertEqual(bool(warnings), case in ("incoming", "custom"))
                     if warnings:
                         self.assertIn("importer.asi", warnings[0]["detail"])
+
+    def test_vodka_linux_config_and_prefix_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            config = home / ".config" / "app.skuza.vodka" / "launcher-config.json"
+            config.parent.mkdir(parents=True)
+            linux_bundle = root / "linux.tar.gz"
+            windows_bundle = root / "windows.zip"
+            self._create_linux_bundle_tar(linux_bundle)
+            self._create_windows_bundle_zip(windows_bundle)
+            env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+                       XDG_DATA_HOME=str(home / ".local" / "share"), APPDATA=str(root / "roaming"),
+                       LOCALAPPDATA=str(root / "local"), VISE_SKIP_SYSTEM_SCAN="1")
+            for key in ("PENGVIN_DIR", "VISE_LINUX_RUNNERS_DIR", "WINEPREFIX", "STEAM_COMPAT_DATA_PATH"):
+                env.pop(key, None)
+            cases = (
+                (root / "custom directory" / "vodka", linux_bundle, True),
+                (home / ".local" / "share" / "app.skuza.vodka" / "versions" / "0.8.1" / "vodka", linux_bundle, False),
+                (home / ".local" / "share" / "app.skuza.vodka" / "runners" / "0.8.1" / "vodka", linux_bundle, False),
+                (home / "Games" / "larp-dilih" / "vodka-0.8.1" / "vodka.exe", windows_bundle, False),
+                (home / ".wine" / "drive_c" / "Games" / "vodka" / "vodka.exe", windows_bundle, False),
+                (home / ".local" / "share" / "Steam" / "steamapps" / "compatdata" / "123" / "pfx" /
+                 "drive_c" / "Games" / "vodka" / "vodka.exe", windows_bundle, False),
+            )
+            for exe, bundle, configured in cases:
+                with self.subTest(exe=exe):
+                    exe.parent.mkdir(parents=True, exist_ok=True)
+                    exe.touch()
+                    config.write_text(json.dumps({"paths": {"larpExe": str(exe) if configured else ""}}),
+                                      encoding="utf-8")
+                    result = run_cli("install", "--bundle", str(bundle), "--dry-run", "--json", env=env)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(Path(json.loads(result.stdout)["target"]), exe.parent)
+                    exe.unlink()
+
+            prefix = root / "custom wine prefix"
+            exe = prefix / "drive_c" / "custom directory" / "vodka.exe"
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            config = prefix / "drive_c" / "users" / "player" / "AppData" / "Roaming" / "app.skuza.vodka" / "launcher-config.json"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({"paths": {"larpExe": r"C:\custom directory\vodka.exe"}}), encoding="utf-8")
+            result = run_cli("install", "--bundle", str(windows_bundle), "--dry-run", "--json",
+                             env=dict(env, WINEPREFIX=str(prefix)))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(Path(json.loads(result.stdout)["target"]), exe.parent)
+
+    def test_menu_key_preserves_settings_and_supports_fresh_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp).resolve()
+            (runner / "pengvin.exe").touch()
+            settings = runner / "plugins" / "vise-menu-settings.json"
+            result = run_cli("menu-key", "Home", "--target", str(runner), "--json")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(settings.read_text())["ui"]["toggle_vk"], 36)
+            for original in ({"version": 1, "ui": {"toggle_vk": 45, "language": "en"}, "extra": [1]},
+                             {"toggle_vk": 45, "language": "en", "extra": [1]}):
+                settings.write_text(json.dumps(original), encoding="utf-8")
+                result = run_cli("menu-key", "F9", "--target", str(runner))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                original.get("ui", original)["toggle_vk"] = 120
+                self.assertEqual(json.loads(settings.read_text()), original)
+            settings.write_text("{bad", encoding="utf-8")
+            result = run_cli("menu-key", "Home", "--target", str(runner))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(settings.read_text(), "{bad")
 
     def test_install_autodetects_pengvin_and_linux_runners(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
