@@ -128,6 +128,8 @@ its ABI 1.11 ordering extension; focus and selection follow upstream.
   of fork features. Prefer stock behavior and APIs; remove fork code once upstream covers it.
 - Keep this fork only for ordering and the optional guarded pause-save bridge while upstream
   has no equivalent. Icons (including Quit), focus routing, and selection pass-through are stock.
+- Outside pause UI, the Steam-overlay and inaccessible kernel-thread safeguards remain until
+  upstream adds equivalent behavior; they are not pause-menu extensions.
 - Rebuild ViseTweaks against both stock VISE and this fork; verify stock icons, registration
   order without the ordering capability, and the controller-B save fallback. When an upstream
   equivalent lands, update dependent mods and this note in the same sync.
