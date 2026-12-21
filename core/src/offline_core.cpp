@@ -2245,6 +2245,7 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
                       (plugin.core_.has_target_image() && capability == "target_image") ||
                       (pause_menu && capability == "pause_menu") ||
+                      (pause_menu && capability == "pause_menu_select_passthrough") ||
                       (pause_order && capability == "pause_menu_order") ||
                       (pause_icon && capability == "pause_menu_icon") ||
                       (pause_quit && capability == "pause_menu_quit_icon") ||

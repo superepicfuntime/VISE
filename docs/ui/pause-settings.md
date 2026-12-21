@@ -33,6 +33,9 @@ before the parser, and the attached widget tree is walked to map our copies.
 - **Mod-row order.** Native plugins may request a signed order through the fork's ABI 1.11
   `pause_menu_order` extension. Smaller values appear first after the stock rows; the default is
   zero, and equal values keep their existing slot order. Changes appear on the next menu build.
+  The optional `pause_menu_select_passthrough` capability advertises that default-priority
+  native rows pass a zero selection result through to the game's copied Settings action.
+  Explicitly ordered rows remain consumed. Plugins can query this instead of guessing by ABI minor.
 - **Mod-row icons.** Upstream ABI 1.9 clones stock rows 0..5, preserving their native icons.
   The fork additionally supports the stock Quit texture (not a stock row) via
   `VISE_PAUSE_ICON_QUIT_TEXTURE`; it changes only the Settings icon leaves in a cloned row.

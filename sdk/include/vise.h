@@ -290,7 +290,8 @@ typedef struct vise_pause_command_v1 {
 /* Invoked when the player selects (Accept / A) this custom pause menu entry.
  * Return non-zero if the plugin handled the selection. The joined fork always
  * consumes explicitly ordered native entries, including a zero return; default
- * entries pass a zero return through to the game. */
+ * entries pass a zero return through to the game. The optional
+ * "pause_menu_select_passthrough" capability explicitly advertises this behavior. */
 typedef int32_t (VISE_CALL *vise_pause_select_fn)(
     void *user,
     vise_handle_t entry);

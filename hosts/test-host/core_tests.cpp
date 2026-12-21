@@ -2423,6 +2423,7 @@ bool abi_15_pause_menu()
         CHECK(!api.has_capability("pause_menu_order"));
         CHECK(!api.has_capability("pause_menu_icon"));
         CHECK(!api.has_capability("pause_menu_quit_icon"));
+        CHECK(api.has_capability("pause_menu_select_passthrough"));
         vise_pause_entry_ordered_desc_v1 unsupported{};
         unsupported.entry = desc;
         unsupported.entry.size = sizeof(unsupported);
@@ -2472,7 +2473,9 @@ bool abi_15_pause_menu()
         CHECK(plugin.start(init_first) == VISE_OK);
         const vise::Host api(first_api);
         CHECK(!api.has_pause_menu());
+        CHECK(!api.has_capability("pause_menu_select_passthrough"));
         core.set_pause_menu_enabled(true);
+        CHECK(api.has_capability("pause_menu_select_passthrough"));
         CHECK(api.has_capability("pause_menu_order"));
         CHECK(api.has_capability("pause_menu_icon"));
         CHECK(api.has_capability("pause_menu_quit_icon"));
@@ -2486,6 +2489,7 @@ bool abi_15_pause_menu()
         CHECK(api.register_pause_entry(&synthetic.entry, &synthetic_handle) == VISE_OK);
         CHECK(api.unregister_pause_entry(synthetic_handle) == VISE_OK);
         core.set_pause_menu_enabled(false);
+        CHECK(!api.has_capability("pause_menu_select_passthrough"));
         PauseTestContext ctx{api};
         vise_handle_t h{};
         CHECK(api.register_pause_entry("Custom Radio", pause_test_select, pause_test_command,
