@@ -2,6 +2,8 @@
 // FILEVERSION / PRODUCTVERSION are four 16-bit integers. The string fields
 // keep the release token, including a pre-release suffix when there is one.
 
+#include <winver.h>
+
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION @VISE_FILEVERSION_CSV@
 PRODUCTVERSION @VISE_FILEVERSION_CSV@

@@ -8,11 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-21
+
+Fork release. Includes the latest upstream changes plus the fork's optional pause ordering and guarded save bridge.
+
 - **Windows runner startup:** VISE no longer refuses to install its script hook when Windows lists an inaccessible kernel-only thread with no user-mode start address. Ordinary inaccessible threads still fail closed.
 - **Steam overlay compatibility:** automatic mode leaves the shared DXGI/D3D12 hooks untouched when Steam's renderer is loaded, even if a VISE HUD is registered. VISE Menu keeps its external D3D11 overlay; `frame_gen_compat = off` remains an explicit override.
 
 ### Fixed
 
+- **Pause routing after stock Save (`c245aca7`):** preserves the top-level pause router when the stock Save screen rebinds it, and recovers a replacement router only when its shape matches the previous top-level router. Native rows such as ViseTweaks' Save and Quit and Quit Game no longer fall through to stock Settings or Save after saving without closing Pause.
 - **GameInput fallback skips `native_input.dll` (`game_input_fallback`, #407):** `auto` (the default) does not call `GameInputCreate` or `GetCurrentReading` while JF Native Keyboard and Mouse is loaded, in both `vise_core.dll` and `vise-luau.asi`. `on` forces the fallback and `off` disables it. An invalid `vise.ini` value stays `auto`.
 - **D3D11 menu overlay stays above the game on Wine (#395):** the HWND fallback is owned by the live game window and reasserts topmost on show, focus, owner, and stale z-order. Native Windows still drops topmost when the game is not the foreground app.
 - **Menu profile keeps Criminal Profile Lock across a restart:** the lock, key, value, condition, and character are stored in `vise-menu-settings.json`. Settings next to a symlink install directory save, a cut-off file keeps the last complete section, and a case-different filename is picked up on load.
