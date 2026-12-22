@@ -8966,9 +8966,34 @@ bool test_pause_list_reentry_and_mouse()
     CHECK(game_ui_pause_route(router.data(), accept.data()) == 1);
     CHECK(harness.selects == 4 && runtime.pause_focus_arm < 0);
 
-    g_ps.pause_visible = false;
+    // The stock Save screen rebinds the existing router; focusing a clone while
+    // those submenu counts are live must not overwrite the top-level stamp.
+    put_counts(10u, 2u, 1u);
+    runtime.pause_router_stamp_pending = true;
+    focus_inside(custom.data(), router.data());
+    CHECK(runtime.pause_router == router.data() && runtime.pause_router_counts == top);
+    CHECK(!runtime.pause_router_stamp_pending);
+    CHECK(runtime.pause_focus_arm == 0 && !runtime.pause_focus_live);
     CHECK(game_ui_pause_route(router.data(), accept.data()) == 7);
-    CHECK(harness.selects == 4 && !runtime.pause_open && !runtime.pause_router);
+    CHECK(harness.selects == 4);
+
+    // A save can replace the router object entirely. A known clone delivered by
+    // a router with the saved top-level shape may recover; a foreign router may not.
+    alignas(8) std::array<uint8_t, 0x38> replacement{};
+    for (std::size_t i = 0; i < top.size(); ++i)
+        std::memcpy(replacement.data() + 0x0Cu + 0x10u * i, &top[i], sizeof(uint32_t));
+    focus_inside(custom.data(), replacement.data());
+    CHECK(runtime.pause_router == replacement.data());
+    CHECK(runtime.pause_router_counts == top);
+    CHECK(runtime.pause_focused == 0 && runtime.pause_focus_live);
+    CHECK(game_ui_pause_route(replacement.data(), accept.data()) == 1);
+    CHECK(harness.selects == 5);
+    CHECK(game_ui_pause_route(phone.data(), accept.data()) == 7);
+    CHECK(harness.selects == 5);
+
+    g_ps.pause_visible = false;
+    CHECK(game_ui_pause_route(replacement.data(), accept.data()) == 7);
+    CHECK(harness.selects == 5 && !runtime.pause_open && !runtime.pause_router);
     CHECK(runtime.pause_focused < 0 && runtime.pause_focus_arm < 0);
 
     game_ui_set_pause_callbacks(runtime, nullptr, nullptr, nullptr, nullptr);

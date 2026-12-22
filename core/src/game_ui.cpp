@@ -20359,22 +20359,45 @@ bool pause_list_sibling(GameUiRuntime& runtime, void* widget) noexcept
 }
 
 // Caller holds pause_mutex. `sibling` is a stock row of the pause list.
+bool pause_router_top_counts(const std::array<uint32_t, 3>& baseline,
+                              const std::array<uint32_t, 3>& counts) noexcept
+{
+    return (baseline[0] || baseline[1] || baseline[2]) &&
+           counts[0] == baseline[0] && counts[2] == baseline[2] &&
+           (counts[1] == baseline[1] || counts[1] == 0u || baseline[1] == 0u);
+}
+
 void pause_note_list_focus(GameUiRuntime& runtime, int32_t focused, bool sibling) noexcept
 {
     std::array<uint32_t, 3> counts{};
     void* const scope = PauseRouteScope::current;
     if (scope && pause_router_counts(scope, counts)) {
         const bool same = runtime.pause_router == nullptr || runtime.pause_router == scope;
-        if (sibling || same) {
+        std::array<uint32_t, 3> old_counts{};
+        const bool old_stale = runtime.pause_router && runtime.pause_router != scope &&
+            (!pause_router_counts(runtime.pause_router, old_counts) ||
+             !pause_router_top_counts(runtime.pause_router_counts, old_counts));
+        const bool replacement = focused >= 0 && !runtime.pause_router_stamp_pending &&
+            old_stale && pause_router_top_counts(runtime.pause_router_counts, counts);
+        const bool compatible = !runtime.pause_router ||
+            !pause_router_top_counts(runtime.pause_router_counts, runtime.pause_router_counts) ||
+            pause_router_top_counts(runtime.pause_router_counts, counts);
+        if (sibling || replacement || (same && (focused < 0 || compatible))) {
             // A stock sibling's dispatch is the top-level pause router, including
             // the focus the menu gives Map/Game on open and again on the way
             // back from a submenu. Counts are mid-rebind here; the return stamps
             // the settled ones.
             runtime.pause_router = scope;
-            runtime.pause_router_counts = counts;
+            if (sibling || !pause_router_top_counts(runtime.pause_router_counts, counts))
+                runtime.pause_router_counts = counts;
             runtime.pause_router_stamp_pending = true;
             runtime.pause_focus_live = focused >= 0;
             runtime.pause_focus_arm = -1;
+            return;
+        }
+        if (focused >= 0 && same) {
+            runtime.pause_focus_live = false;
+            runtime.pause_focus_arm = focused;
             return;
         }
         // Another router's focus (the phone, a submenu back dispatch) must not
@@ -20609,8 +20632,12 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
             // the same router leaves the stamp to the outer one.
             runtime->pause_router_stamp_pending = false;
             std::array<uint32_t, 3> counts{};
-            if (pause_router_counts(router, counts))
-                runtime->pause_router_counts = counts;
+            if (pause_router_counts(router, counts) &&
+                (!pause_router_top_counts(runtime->pause_router_counts, runtime->pause_router_counts) ||
+                 pause_router_top_counts(runtime->pause_router_counts, counts))) {
+                if (counts[1] != 0u || runtime->pause_router_counts[1] == 0u)
+                    runtime->pause_router_counts = counts;
+            }
         }
     }
     return result;

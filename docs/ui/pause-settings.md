@@ -103,6 +103,11 @@ delivered focus returns. While it moves focus its second binding list is empty
 (`(2,0,1)` at FocusGained, `(2,2,1)` before and after); a nested dispatch of the
 same router leaves the stamp to the outer dispatch.
 Returning from a custom page restores the index but requires fresh focus to arm Accept.
+The stock Save screen can rebind the same router or replace it. Focus on a known
+custom row preserves the saved top-level router stamp while submenu counts are live;
+a replacement router is accepted only when its shape matches that stamp and the
+previous router no longer does. Foreign routers are not adopted merely because a
+custom row received focus.
 Closing Pause clears focus, router ownership and cached
 widget pointers, including on the game-thread tick.
 The visibility check reads the HUD screen manager through the pointer at
