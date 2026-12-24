@@ -1,4 +1,7 @@
+#include "budget.hpp"
 #include "dgtex.hpp"
+#include "game_root.hpp"
+#include "../../vodka_paths.hpp"
 #include "planner.hpp"
 #include "pool_io.hpp"
 #include "residency.hpp"
@@ -10,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -493,6 +497,17 @@ void test_plan_all_dedupe_and_grouping() {
     check(saw_unreadable, "reader failure logged");
 }
 
+void test_dgtex_budget() {
+    constexpr std::uint64_t mib = 1ull << 20;
+    check(kMaxDgtexBytes == 1024u * mib && kMaxDgtexTotalBytes == 2048u * mib, "file and total limits");
+    check(fits_dgtex_budget(0, kMaxDgtexBytes), "largest file fits an empty budget");
+    check(fits_dgtex_budget(1023u * mib, 140u * mib), "total may pass the single-file limit");
+    check(fits_dgtex_budget(kMaxDgtexTotalBytes - 4096u, 4096u), "budget can be filled exactly");
+    check(!fits_dgtex_budget(kMaxDgtexTotalBytes - 4096u, 4097u), "one byte over the budget is rejected");
+    check(!fits_dgtex_budget(kMaxDgtexTotalBytes, 1u), "full budget rejects any file");
+    check(!fits_dgtex_budget(4096u, (std::numeric_limits<std::uint64_t>::max)()), "budget check does not wrap");
+}
+
 void test_pool_io_roundtrip() {
     namespace fs = std::filesystem;
     const StockPool stock = make_stock();
@@ -515,6 +530,29 @@ void test_pool_io_roundtrip() {
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "data" / "ttdb" / "props", ec);
+    using vise::launcher::game_dir_utf8;
+    check(game_dir_utf8(R"({"paths":{"gameDir":"D:\\Games\\GTA VI"}})") == R"(D:\Games\GTA VI)",
+          "VODKA path with escaped backslashes");
+    check(game_dir_utf8(R"({"paths":{"game_dir":"D:\\Games\\GTA VI"}})") == R"(D:\Games\GTA VI)",
+          "VODKA snake_case game_dir key");
+    check(game_dir_utf8(R"({"gameDir":null,"paths":{"game_dir":"D:\\Games\\GTA VI"}})") == R"(D:\Games\GTA VI)",
+          "fallback to game_dir when gameDir is null");
+    check(game_dir_utf8(R"({"gameDir": "D:\/games"})") == "D:/games", "escaped slash");
+    check(game_dir_utf8(R"({"gameDir":null})").empty(), "null gameDir ignored");
+    check(game_dir_utf8(R"({"gameDir":"bad\)").empty(), "truncated launcher path ignored");
+    check(has_game_data(dir), "absolute game directory with texture pools");
+    check(!has_game_data(dir / "data") && !has_game_data({}), "missing texture pools rejected");
+    check(!has_game_data("."), "relative launcher path ignored");
+
+    const fs::path game_dir_txt = dir / "game-dir.txt";
+    {
+        std::ofstream out(game_dir_txt, std::ios::binary);
+        const auto utf8 = dir.u8string();
+        out << "\xEF\xBB\xBF\"" << std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()) << "\"\r\n";
+    }
+    check(read_game_dir_txt(game_dir_txt) == dir, "game-dir.txt reads quoted UTF-8 path with BOM");
+    check(read_game_dir_txt(dir / "missing-game-dir.txt").empty(), "missing game-dir.txt ignored");
+
     const fs::path pool_path = dir / "data" / "ttdb" / "props" / "test.ttpf";
     {
         std::ofstream out(pool_path, std::ios::binary);
@@ -556,6 +594,7 @@ int main() {
     test_plan_pool_replace();
     test_plan_pool_alignment_gap();
     test_plan_all_dedupe_and_grouping();
+    test_dgtex_budget();
     test_pool_io_roundtrip();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

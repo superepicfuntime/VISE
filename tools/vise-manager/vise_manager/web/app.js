@@ -1,0 +1,2026 @@
+/* VISE Manager — GTA VI / vise.website Companion Controller */
+(() => {
+  "use strict";
+
+  const PAGES = ["play", "mods", "presets", "config", "logs"];
+
+  const ONBOARDING_STEPS = [
+    {
+      kicker: "STEP 1 OF 3",
+      title: "Connect your GTA VI runner",
+      desc: "Select your VIctory/Bogdy, VODKA, Darner, ReVictory, or custom GTA VI runner folder. Existing mods, scripts, and vise.ini stay intact.",
+      cta: "Select Runner Folder",
+      action: "add",
+    },
+    {
+      kicker: "STEP 2 OF 3",
+      title: "One-click verified VISE updates",
+      desc: "VISE Manager checks GitHub releases, verifies SHA-256 checksums, backs up existing files, and updates core DLLs safely without touching your mods.",
+      cta: "Check Latest Release",
+      action: "check",
+    },
+    {
+      kicker: "STEP 3 OF 3",
+      title: "Drop mods anywhere & play",
+      desc: "Drag any .asi plugin, .luau script, .dgtex texture, XML preset, or .zip archive right onto this window to install it into your active runner.",
+      cta: "Select Runner Folder",
+      action: "add",
+    },
+  ];
+
+  const state = {
+    data: null,
+    page: "play",
+    inputMode: "keyboard", // "keyboard" | "xbox" | "ps"
+    gpFocused: null,
+    onboardingStep: 0,
+    mods: { plugins: [], scripts: [] },
+    modsFilter: "all",
+    modsQuery: "",
+    hub: {
+      loading: false,
+      loaded: false,
+      error: "",
+      hubUrl: "https://vise.website",
+      items: [],
+      page: 1,
+      pages: 1,
+      total: 0,
+      category: "",
+      sort: "trending",
+      installingSlug: "",
+    },
+    hubSearchTimer: null,
+    presets: { presets: [], conflicts: [] },
+    conflictsExpanded: false,
+    config: null,
+    configSubtab: "guided",
+    guidedDraft: {},
+    rawDraft: "",
+    configDirty: false,
+    logs: { exists: false, path: "", lines: [], summary: {} },
+    logsLevel: "ALL",
+    logsQuery: "",
+    logsLive: false,
+    logsTimer: null,
+    dragDepth: 0,
+    uiSounds: localStorage.getItem("vise_ui_sounds") !== "0",
+  };
+
+  let audioCtx = null;
+
+  function tickSound(pitch = 500) {
+    if (!state.uiSounds) return;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(pitch, audioCtx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(pitch * 0.55, audioCtx.currentTime + 0.022);
+      gain.gain.setValueAtTime(0.026, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.022);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.022);
+    } catch (_) {}
+  }
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function api() {
+    return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
+  }
+
+  async function callApi(method, ...args) {
+    const bridge = api();
+    if (!bridge || typeof bridge[method] !== "function") {
+      return { ok: false, error: "Desktop bridge unavailable" };
+    }
+    try {
+      return await bridge[method](...args);
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  }
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function showToast(message, tone = "info") {
+    const stack = $("#toast-stack");
+    const el = document.createElement("div");
+    el.className = `toast ${tone}`;
+    el.textContent = message;
+    stack.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity 180ms ease";
+      setTimeout(() => el.remove(), 200);
+    }, 3200);
+  }
+
+  function activeRunner() {
+    if (!state.data || !state.data.installs.length) return null;
+    return state.data.installs.find((i) => i.id === state.data.active_id) || state.data.installs[0];
+  }
+
+  function splitHeroTitle(install) {
+    const title = (install.title || "").trim();
+    const verMatch = title.match(/^(.+?)\s+(v\d[\w.-]*)$/i);
+    if (verMatch) return { line1: verMatch[1], line2: verMatch[2] };
+    const parenMatch = title.match(/^(.+?)\s*\(([^)]+)\)$/);
+    if (parenMatch) return { line1: parenMatch[1], line2: parenMatch[2] };
+    if (title.toLowerCase() === (install.launcher || "").toLowerCase()) {
+      return { line1: title, line2: `GTA VI ${install.target_build || "1.0.2.1"}` };
+    }
+    return { line1: title, line2: `${install.launcher} Runner` };
+  }
+
+  function dotTone(status) {
+    if (status === "up_to_date" || status === "installed") return "ok";
+    if (status === "update_available") return "warn";
+    return "dim";
+  }
+
+  function updateNavUnderline() {
+    const activeTab = document.querySelector(`.nav-tab[data-page="${state.page}"]`);
+    const bar = $("#nav-underline");
+    if (!activeTab || !bar) return;
+    bar.style.width = `${activeTab.offsetWidth + 12}px`;
+    bar.style.transform = `translateX(${activeTab.offsetLeft - 6}px)`;
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme === "midnight" ? "midnight" : "vice-dusk");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Global State Rendering
+  // ---------------------------------------------------------------------------
+
+  function renderGlobal() {
+    const data = state.data;
+    if (!data) return;
+
+    $("#app-version").textContent = data.app.version;
+    applyTheme(data.settings.theme);
+
+    // Self-update strip
+    const mrel = data.manager_release;
+    $("#self-update-banner").hidden = !mrel;
+    if (mrel) {
+      $("#self-update-text").textContent = `VISE Manager ${mrel.version} is available`;
+      $("#btn-apply-self-update").textContent = mrel.is_frozen ? "Update & Restart" : "View Release";
+    }
+
+    // Topbar badges
+    const active = activeRunner();
+    const supMods = $("#sup-mods");
+    if (active) {
+      const userTotal = (active.user_plugin_count || 0) + (active.script_count || 0);
+      supMods.textContent = String(userTotal);
+      supMods.hidden = userTotal === 0;
+    } else {
+      supMods.hidden = true;
+    }
+    $("#dot-conflicts").hidden = !(data.conflict_count > 0);
+    $("#dot-dirty").hidden = !state.configDirty;
+
+    // Activity & HUD status
+    $("#activity-pulse").hidden = !data.busy;
+    $("#status-spinner").hidden = !data.busy;
+    $("#drawer-status").textContent = data.busy ? data.busy_label || "Working..." : "Idle";
+    if (data.busy) {
+      $("#status-text").textContent = data.busy_label || "Working...";
+    } else if (data.release) {
+      $("#status-text").textContent = `Latest VISE ${data.release.version}`;
+    } else {
+      $("#status-text").textContent = `${data.installs.length} installation${data.installs.length === 1 ? "" : "s"}`;
+    }
+
+    // HUD context prompts & auto-switched keyboard / Xbox / PlayStation glyphs
+    syncInputGlyphs();
+
+    renderPlay();
+    renderActivity();
+  }
+
+  function glyphsFor(mode) {
+    if (mode === "ps") {
+      return { prev: "L1", next: "R1", primary: "✕", back: "○", check: "△", secondary: "□" };
+    }
+    if (mode === "xbox") {
+      return { prev: "LB", next: "RB", primary: "A", back: "B", check: "Y", secondary: "X" };
+    }
+    return { prev: "Q", next: "E", primary: "Enter", back: "Esc", check: "F5", secondary: "X" };
+  }
+
+  function syncInputGlyphs() {
+    const mode = state.inputMode;
+    document.documentElement.setAttribute("data-input", mode);
+    const g = glyphsFor(mode);
+    $("#nav-prev").textContent = g.prev;
+    $("#nav-next").textContent = g.next;
+    $("#hud-check-key").textContent = g.check;
+    $("#hud-primary-key").textContent = g.primary;
+    $("#hud-back-key").textContent = g.back;
+    $("#hud-secondary-key").textContent = g.secondary;
+
+    const modalOpen = !$("#modal-backdrop").hidden;
+    const drawerOpen = $("#activity-drawer").classList.contains("open");
+    const active = activeRunner();
+
+    const primaryHint = $("#hud-primary-hint");
+    const secondaryHint = $("#hud-secondary-hint");
+    const backHint = $("#hud-back-hint");
+
+    backHint.hidden = !(modalOpen || drawerOpen || (mode !== "keyboard" && state.page !== "play"));
+
+    if (modalOpen) {
+      primaryHint.hidden = false;
+      $("#hud-primary-label").textContent = "Select";
+      secondaryHint.hidden = true;
+      return;
+    }
+
+    if (state.page === "play" && active) {
+      primaryHint.hidden = false;
+      $("#hud-primary-label").textContent = mode === "keyboard" ? "Play" : "Select";
+      const needsUpdate = !active.installed || active.needs_update;
+      secondaryHint.hidden = mode === "keyboard";
+      $("#hud-secondary-label").textContent = needsUpdate ? "Update" : "Release Notes";
+    } else if (state.page === "mods") {
+      primaryHint.hidden = mode === "keyboard";
+      $("#hud-primary-label").textContent = state.modsFilter === "browse" ? "Install" : "Toggle";
+      secondaryHint.hidden = mode === "keyboard";
+      $("#hud-secondary-label").textContent = "Filter";
+    } else if (state.page === "presets") {
+      primaryHint.hidden = mode === "keyboard";
+      $("#hud-primary-label").textContent = "Toggle";
+      secondaryHint.hidden = true;
+    } else if (state.page === "config") {
+      primaryHint.hidden = !state.configDirty && mode === "keyboard";
+      $("#hud-primary-label").textContent = state.configDirty ? "Save" : "Toggle";
+      secondaryHint.hidden = mode === "keyboard";
+      $("#hud-secondary-label").textContent = state.configSubtab === "guided" ? "Raw INI" : "Guided";
+    } else if (state.page === "logs") {
+      primaryHint.hidden = mode === "keyboard";
+      $("#hud-primary-label").textContent = "Export";
+      secondaryHint.hidden = mode === "keyboard";
+      $("#hud-secondary-label").textContent = "Level";
+    } else {
+      primaryHint.hidden = true;
+      secondaryHint.hidden = true;
+    }
+  }
+
+  function setInputMode(mode) {
+    if (state.inputMode === mode) return;
+    state.inputMode = mode;
+    if (mode === "keyboard") clearGamepadFocus();
+    syncInputGlyphs();
+  }
+
+  function clearGamepadFocus() {
+    if (state.gpFocused) {
+      state.gpFocused.classList.remove("gp-focus");
+      state.gpFocused = null;
+    }
+    $$(".gp-focus").forEach((el) => el.classList.remove("gp-focus"));
+  }
+
+  function isVisibleFocusable(el) {
+    if (!el || el.disabled || el.hidden || el.closest("[hidden]")) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function getFocusableList() {
+    if (!$("#modal-backdrop").hidden) {
+      return $$(
+        "#modal-backdrop .cfg-row, #modal-backdrop .modal-footer button, #modal-backdrop #modal-close"
+      ).filter(isVisibleFocusable);
+    }
+    if ($("#activity-drawer").classList.contains("open")) {
+      return $$("#activity-drawer button").filter(isVisibleFocusable);
+    }
+    if (state.page === "play") {
+      if (!$("#onboarding-wrap").hidden) {
+        return $$("#onboarding-wrap button").filter(isVisibleFocusable);
+      }
+      return $$(
+        "#play-hero .cta-primary, #play-hero .cta-secondary, #play-hero .proxy-strip, #play-hero .hero-util-link, #install-menu .install-item, #btn-update-all, #quick-stats .qstat"
+      ).filter(isVisibleFocusable);
+    }
+    if (state.page === "mods") {
+      if (state.modsFilter === "browse") {
+        return [
+          ...$$("#page-mods .hub-card"),
+          $("#btn-hub-refresh"),
+          $("#btn-browse-mod"),
+        ].filter(isVisibleFocusable);
+      }
+      return [
+        ...$$("#page-mods .mod-row"),
+        $("#btn-browse-mod"),
+        $("#btn-open-mods-folder"),
+      ].filter(isVisibleFocusable);
+    }
+    if (state.page === "presets") {
+      return $$("#page-presets .preset-tile, #conflict-toggle, #btn-open-presets-folder").filter(isVisibleFocusable);
+    }
+    if (state.page === "config") {
+      if (state.configSubtab === "guided") {
+        return $$("#config-guided-groups .cfg-row, #btn-config-save, #btn-config-revert").filter(isVisibleFocusable);
+      }
+      return $$("#btn-config-save, #btn-config-revert, #btn-open-ini-ext").filter(isVisibleFocusable);
+    }
+    if (state.page === "logs") {
+      return $$("#btn-export-bundle, #btn-reload-logs, #page-logs .inline-switch").filter(isVisibleFocusable);
+    }
+    return [];
+  }
+
+  function focusElement(el) {
+    clearGamepadFocus();
+    if (!el) return;
+    state.gpFocused = el;
+    el.classList.add("gp-focus");
+    el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  function moveGamepadFocus(dx, dy) {
+    const list = getFocusableList();
+    if (!list.length) return;
+
+    if (!state.gpFocused || !list.includes(state.gpFocused)) {
+      focusElement(list[0]);
+      tickSound(480);
+      return;
+    }
+
+    // Special intuitive horizontal jump on Play page: Hero <-> Installations
+    if (state.page === "play" && dx !== 0 && $("#modal-backdrop").hidden && !$("#activity-drawer").classList.contains("open")) {
+      const inPanel = Boolean(state.gpFocused.closest(".play-panel"));
+      if (dx > 0 && !inPanel) {
+        const sel = $("#install-menu .install-item.selected") || $("#install-menu .install-item");
+        if (sel) {
+          focusElement(sel);
+          tickSound(520);
+          return;
+        }
+      } else if (dx < 0 && inPanel) {
+        const heroPrimary = $("#play-hero .cta-primary");
+        if (heroPrimary) {
+          focusElement(heroPrimary);
+          tickSound(460);
+          return;
+        }
+      }
+    }
+
+    const idx = list.indexOf(state.gpFocused);
+    const step = dy !== 0 ? dy : dx;
+    const next = list[(idx + step + list.length) % list.length];
+    focusElement(next);
+    tickSound(step > 0 ? 510 : 460);
+  }
+
+  function activateGamepadFocused() {
+    const list = getFocusableList();
+    let target = state.gpFocused && list.includes(state.gpFocused) ? state.gpFocused : list[0];
+    if (!target) return;
+    focusElement(target);
+
+    if (target.matches(".hub-card")) {
+      const btn = target.querySelector(".hub-install-btn");
+      if (btn && !btn.disabled) {
+        btn.click();
+        return;
+      }
+    }
+    if (target.matches(".mod-row, .preset-tile, .cfg-row, .proxy-strip, .inline-switch")) {
+      const cb = target.querySelector('input[type="checkbox"]');
+      if (cb && !cb.disabled) {
+        cb.checked = !cb.checked;
+        cb.dispatchEvent(new Event("change", { bubbles: true }));
+        return;
+      }
+      const sel = target.querySelector("select");
+      if (sel && sel.options.length) {
+        sel.selectedIndex = (sel.selectedIndex + 1) % sel.options.length;
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        tickSound(560);
+        return;
+      }
+      const num = target.querySelector('input[type="number"]');
+      if (num) {
+        const min = Number(num.min || 1);
+        const max = Number(num.max || 240);
+        const step = max > 100 ? 15 : 8;
+        const nextVal = Number(num.value || min) + step;
+        num.value = String(nextVal > max ? min : nextVal);
+        num.dispatchEvent(new Event("change", { bubbles: true }));
+        tickSound(560);
+        return;
+      }
+      const btn = target.querySelector("button");
+      if (btn) {
+        btn.click();
+        return;
+      }
+    }
+    target.click();
+  }
+
+  function triggerSecondaryShortcut() {
+    if (!$("#modal-backdrop").hidden || $("#activity-drawer").classList.contains("open")) return;
+    const active = activeRunner();
+    if (state.page === "play" && active) {
+      const needsUpdate = !active.installed || active.needs_update;
+      if (needsUpdate) runUpdate(active.id, false);
+      else showReleaseNotes();
+    } else if (state.page === "mods") {
+      const order = ["all", "user", "script", "core", "browse"];
+      const next = order[(order.indexOf(state.modsFilter) + 1) % order.length];
+      const btn = document.querySelector(`#mods-filter .sub-tab[data-filter="${next}"]`);
+      if (btn) btn.click();
+    } else if (state.page === "config") {
+      const next = state.configSubtab === "guided" ? "raw" : "guided";
+      const btn = document.querySelector(`#config-mode-tabs .sub-tab[data-subtab="${next}"]`);
+      if (btn) btn.click();
+    } else if (state.page === "logs") {
+      const order = ["ALL", "ERROR", "WARN", "INFO"];
+      const next = order[(order.indexOf(state.logsLevel) + 1) % order.length];
+      const btn = document.querySelector(`#logs-level-filter .sub-tab[data-level="${next}"]`);
+      if (btn) btn.click();
+    }
+  }
+
+  function triggerGamepadBack() {
+    tickSound(410);
+    if (!$("#modal-backdrop").hidden) {
+      closeModal();
+      clearGamepadFocus();
+      syncInputGlyphs();
+      return;
+    }
+    if ($("#activity-drawer").classList.contains("open")) {
+      toggleDrawer(false);
+      clearGamepadFocus();
+      syncInputGlyphs();
+      return;
+    }
+    if (state.page !== "play") {
+      switchPage("play");
+    }
+  }
+
+  function scrollActiveRegion(dy) {
+    const el =
+      (!$("#modal-backdrop").hidden && $("#modal-body")) ||
+      ($("#activity-drawer").classList.contains("open") && $("#activity-list")) ||
+      (state.page === "logs" && $("#log-terminal")) ||
+      document.querySelector(`#page-${state.page} .scroll-region`) ||
+      (state.page === "play" && $("#install-menu"));
+    if (el) el.scrollTop += dy;
+  }
+
+  // Native Gamepad API polling loop (zero cost when no controller is connected)
+  const gpState = {
+    rafId: 0,
+    prevButtons: {},
+    navDir: null,
+    navNextAt: 0,
+  };
+
+  function detectControllerKind(gp) {
+    const id = String((gp && gp.id) || "").toLowerCase();
+    if (/dualsense|dualshock|playstation|sony|054c|wireless controller/.test(id)) return "ps";
+    return "xbox";
+  }
+
+  function activeGamepads() {
+    if (!navigator.getGamepads) return [];
+    return Array.from(navigator.getGamepads()).filter((g) => g && g.connected);
+  }
+
+  function pollGamepads(now) {
+    const pads = activeGamepads();
+    if (!pads.length) {
+      gpState.rafId = 0;
+      return;
+    }
+
+    const gp = pads[0];
+    const kind = detectControllerKind(gp);
+    const pressed = (idx) => Boolean(gp.buttons[idx] && gp.buttons[idx].pressed);
+    const justPressed = (idx) => {
+      const cur = pressed(idx);
+      const was = Boolean(gpState.prevButtons[idx]);
+      gpState.prevButtons[idx] = cur;
+      return cur && !was;
+    };
+
+    const modalOpen = !$("#modal-backdrop").hidden;
+    const drawerOpen = $("#activity-drawer").classList.contains("open");
+
+    // Shoulder bumpers: cycle pages (LB / RB or L1 / R1)
+    if (justPressed(4)) {
+      setInputMode(kind);
+      if (!modalOpen && !drawerOpen) cyclePage(-1);
+    }
+    if (justPressed(5)) {
+      setInputMode(kind);
+      if (!modalOpen && !drawerOpen) cyclePage(1);
+    }
+
+    // Face buttons: A/Cross (0), B/Circle (1), X/Square (2), Y/Triangle (3)
+    if (justPressed(0)) {
+      setInputMode(kind);
+      if (state.page === "config" && state.configDirty && !modalOpen && !state.gpFocused) {
+        saveConfig();
+      } else {
+        activateGamepadFocused();
+      }
+    }
+    if (justPressed(1)) {
+      setInputMode(kind);
+      triggerGamepadBack();
+    }
+    if (justPressed(2)) {
+      setInputMode(kind);
+      triggerSecondaryShortcut();
+    }
+    if (justPressed(3)) {
+      setInputMode(kind);
+      tickSound(560);
+      callApi("check_updates");
+    }
+
+    // Select (8) -> Activity drawer, Start (9) -> Preferences modal
+    if (justPressed(8)) {
+      setInputMode(kind);
+      tickSound(480);
+      toggleDrawer();
+      syncInputGlyphs();
+    }
+    if (justPressed(9)) {
+      setInputMode(kind);
+      tickSound(500);
+      if (modalOpen) closeModal();
+      else openPreferencesModal();
+      syncInputGlyphs();
+    }
+
+    // D-pad (12 up, 13 down, 14 left, 15 right) + Left Stick (axes 0, 1)
+    const lx = gp.axes[0] || 0;
+    const ly = gp.axes[1] || 0;
+    let dx = 0;
+    let dy = 0;
+    if (pressed(12) || ly < -0.5) dy = -1;
+    else if (pressed(13) || ly > 0.5) dy = 1;
+    else if (pressed(14) || lx < -0.5) dx = -1;
+    else if (pressed(15) || lx > 0.5) dx = 1;
+
+    const dirKey = dx || dy ? `${dx},${dy}` : null;
+    if (dirKey) {
+      setInputMode(kind);
+      if (gpState.navDir !== dirKey) {
+        gpState.navDir = dirKey;
+        gpState.navNextAt = now + 320;
+        moveGamepadFocus(dx, dy);
+      } else if (now >= gpState.navNextAt) {
+        gpState.navNextAt = now + 110;
+        moveGamepadFocus(dx, dy);
+      }
+    } else {
+      gpState.navDir = null;
+    }
+
+    // Right Stick Y (axis 3) smooth scroll
+    const ry = gp.axes[3] || 0;
+    if (Math.abs(ry) > 0.25) {
+      setInputMode(kind);
+      scrollActiveRegion(ry * 14);
+    }
+
+    gpState.rafId = requestAnimationFrame(pollGamepads);
+  }
+
+  function startGamepadPolling() {
+    if (!gpState.rafId && activeGamepads().length) {
+      gpState.rafId = requestAnimationFrame(pollGamepads);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Page 1: PLAY
+  // ---------------------------------------------------------------------------
+
+  function renderOnboarding() {
+    const step = ONBOARDING_STEPS[state.onboardingStep] || ONBOARDING_STEPS[0];
+    $("#ob-kicker").textContent = step.kicker;
+    $("#ob-title").textContent = step.title;
+    $("#ob-desc").textContent = step.desc;
+    const btn = $("#btn-ob-add");
+    btn.textContent = step.cta;
+    btn.onclick = () => (step.action === "check" ? callApi("check_updates") : addCustomRunner());
+    $("#ob-prev").disabled = state.onboardingStep === 0;
+    $("#ob-next").textContent = state.onboardingStep === ONBOARDING_STEPS.length - 1 ? "Select Folder" : "Next";
+    $$("#ob-dots .ob-dot").forEach((d, idx) => d.classList.toggle("active", idx === state.onboardingStep));
+  }
+
+  function renderPlay() {
+    const data = state.data;
+    if (!data) return;
+    const active = activeRunner();
+    const rel = data.release;
+
+    $("#onboarding-wrap").hidden = Boolean(active);
+    $("#play-grid").hidden = !active;
+
+    if (!active) {
+      renderOnboarding();
+      return;
+    }
+
+    const { line1, line2 } = splitHeroTitle(active);
+    const kickerParts = [`GTA VI ${active.target_build || "1.0.2.1"}`, `${active.launcher} Launcher`];
+    if (active.is_default) kickerParts.push("Default");
+    if (active.is_custom) kickerParts.push("Custom");
+
+    const needsUpdate = !active.installed || active.needs_update;
+    const isRepair = Boolean(active.installed && active.needs_update && rel && active.version === rel.version);
+
+    let statusHtml = "";
+    if (!active.installed) {
+      statusHtml = `<span class="status-dot dim"></span><span>VISE not installed</span>${
+        rel ? `<button type="button" class="ver-action-link" id="hero-rel-link">v${esc(rel.version)} available</button>` : ""
+      }`;
+    } else if (isRepair && rel) {
+      statusHtml = `<span class="status-dot warn"></span><span>VISE ${esc(active.version)}</span><button type="button" class="ver-action-link" id="hero-rel-link">Reinstall ${esc(rel.version)} recommended</button>`;
+    } else if (active.needs_update && rel) {
+      statusHtml = `<span class="status-dot warn"></span><span>VISE ${esc(active.version)} installed</span><button type="button" class="ver-action-link" id="hero-rel-link">→ ${esc(rel.version)} available</button>`;
+    } else {
+      statusHtml = `<span class="status-dot ok"></span><span>VISE ${esc(active.version || "installed")} · Up to date</span>`;
+    }
+
+    const ctaButtons = needsUpdate
+      ? `<button type="button" class="cta-primary is-update" id="hero-update-cta" ${data.busy ? "disabled" : ""}>
+           <svg class="ic ic-16" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>
+           ${esc(
+             !active.installed
+               ? rel
+                 ? `Install VISE ${rel.version}`
+                 : "Install VISE"
+               : isRepair && rel
+               ? `Repair VISE ${rel.version}`
+               : rel
+               ? `Update to ${rel.version}`
+               : "Update VISE"
+           )}
+         </button>
+         <button type="button" class="cta-secondary" id="hero-play-cta" ${!active.has_exe ? "disabled" : ""}>
+           <svg class="ic ic-15" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></svg>
+           Play
+         </button>`
+      : `<button type="button" class="cta-primary" id="hero-play-cta" ${!active.has_exe ? "disabled" : ""}>
+           <svg class="ic ic-16" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></svg>
+           Play
+         </button>`;
+
+    $("#play-hero").innerHTML = `
+      <div class="hero-kicker">${esc(kickerParts.join("  ·  "))}</div>
+      <div class="hero-title-group">
+        <h1 class="hero-line-1">${esc(line1)}</h1>
+        <div class="hero-line-2">${esc(line2)}</div>
+      </div>
+
+      <div class="hero-status-line">${statusHtml}</div>
+
+      <div class="hero-path-row">
+        <button type="button" class="path-copy-btn" id="hero-copy-path" title="Copy installation path">
+          <svg class="ic ic-13" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="1"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>${esc(active.runner_dir)}</span>
+        </button>
+        <button type="button" class="icon-btn" id="hero-open-folder" title="Open runner folder">
+          <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        </button>
+      </div>
+
+      ${active.manifest_error && active.installed ? `<div class="hero-warning">${esc(active.manifest_error)}</div>` : ""}
+
+      <div class="hero-cta-row">${ctaButtons}</div>
+
+      <div class="hero-utils">
+        <label class="proxy-strip" title="Toggle xinput1_4.dll proxy">
+          <span>VISE Proxy</span>
+          <span class="geo-switch">
+            <input type="checkbox" id="hero-proxy-toggle" ${active.proxy_enabled ? "checked" : ""} ${!active.has_proxy_files ? "disabled" : ""}>
+            <span class="geo-track"></span>
+          </span>
+        </label>
+        <button type="button" class="hero-util-link" id="hero-notes-btn" ${!rel ? "disabled" : ""}>Release Notes</button>
+        <button type="button" class="hero-util-link" id="hero-reinstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>Reinstall</button>
+        <button type="button" class="hero-util-link danger" id="hero-uninstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>Uninstall</button>
+        ${active.is_custom ? `<button type="button" class="hero-util-link danger" id="hero-remove-btn">Remove Folder</button>` : ""}
+      </div>
+    `;
+
+    const relLink = $("#hero-rel-link");
+    if (relLink) relLink.onclick = showReleaseNotes;
+    $("#hero-copy-path").onclick = () => copyPath(active.runner_dir);
+    $("#hero-open-folder").onclick = () => callApi("open_path", active.runner_dir);
+    const uBtn = $("#hero-update-cta");
+    if (uBtn) uBtn.onclick = () => runUpdate(active.id, false);
+    const pBtn = $("#hero-play-cta");
+    if (pBtn) pBtn.onclick = () => runLaunch(active.id);
+    $("#hero-proxy-toggle").onchange = async (e) => {
+      tickSound(e.target.checked ? 620 : 420);
+      const res = await callApi("set_proxy_enabled", e.target.checked, active.id);
+      if (!res.ok) {
+        e.target.checked = !e.target.checked;
+        showToast(res.error || "Could not toggle proxy", "error");
+      } else {
+        state.data = res.state;
+        renderGlobal();
+        showToast(`VISE proxy ${res.enabled ? "enabled" : "disabled"}`, "success");
+      }
+    };
+    $("#hero-notes-btn").onclick = showReleaseNotes;
+    $("#hero-reinstall-btn").onclick = () => runUpdate(active.id, true);
+    $("#hero-uninstall-btn").onclick = () => confirmUninstall(active);
+    const rmBtn = $("#hero-remove-btn");
+    if (rmBtn) {
+      rmBtn.onclick = async () => {
+        const res = await callApi("remove_custom_runner", active.id);
+        if (res.ok) {
+          state.data = res.state;
+          renderGlobal();
+          showToast("Removed custom folder", "info");
+        }
+      };
+    }
+
+    // Right Panel: Installations list (GTA VI stark white active bar)
+    $("#install-menu").innerHTML = data.installs
+      .map((inst) => {
+        const isSel = inst.id === data.active_id;
+        let verLabel = inst.version ? `v${inst.version}` : "Not installed";
+        let verCls = "";
+        if (inst.needs_update && rel) {
+          if (!inst.version) verLabel = `Install ${rel.version}`;
+          else if (inst.version === rel.version) verLabel = `Repair ${rel.version}`;
+          else verLabel = `${inst.version} → ${rel.version}`;
+          verCls = "warn";
+        }
+        return `
+          <button type="button" class="install-item ${isSel ? "selected" : ""}" data-select-runner="${esc(inst.id)}" role="option" aria-selected="${isSel}">
+            <div class="inst-left">
+              <div class="inst-name">${esc(inst.title)}</div>
+              <div class="inst-launcher">${esc(inst.launcher)}${inst.is_default ? " · Default" : ""}</div>
+            </div>
+            <div class="inst-right">
+              <span class="inst-ver ${verCls}">${esc(verLabel)}</span>
+              <span class="status-dot ${dotTone(inst.status)}"></span>
+            </div>
+          </button>`;
+      })
+      .join("");
+
+    const updAll = $("#btn-update-all");
+    updAll.hidden = data.update_count < 2;
+    updAll.disabled = data.busy;
+    $("#btn-update-all-label").textContent = `Update All Installations (${data.update_count})`;
+
+    const userMods = active.user_plugin_count || 0;
+    const scripts = active.script_count || 0;
+    const conflicts = data.conflict_count || 0;
+    $("#quick-stats").innerHTML = `
+      <button type="button" class="qstat" data-jump="mods" data-mod-filter="user">
+        <strong>${userMods}</strong><span>User Mods</span>
+      </button>
+      <button type="button" class="qstat" data-jump="mods" data-mod-filter="script">
+        <strong>${scripts}</strong><span>Scripts</span>
+      </button>
+      <button type="button" class="qstat" data-jump="presets">
+        <strong class="${conflicts > 0 ? "warn" : ""}">${conflicts}</strong><span>Conflicts</span>
+      </button>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Page 2: MODS (User Mods & Scripts separated cleanly from Core VISE Modules)
+  // ---------------------------------------------------------------------------
+
+  async function loadMods() {
+    const res = await callApi("get_mods");
+    if (res.ok) {
+      state.mods = { plugins: res.plugins || [], scripts: res.scripts || [] };
+      renderMods();
+    }
+  }
+
+  function renderModRow(item) {
+    const ext = item.kind === "plugin" ? "ASI" : "LUAU";
+    return `
+      <div class="mod-row ${item.enabled ? "" : "disabled"}">
+        <div class="mod-name-wrap">
+          <span class="mod-name">${esc(item.name)}</span>
+          ${item.is_core ? `<span class="mod-core-mark">Core</span>` : ""}
+        </div>
+        <span class="mod-ext">${ext}</span>
+        <span class="mod-size">${esc(item.size_label)}</span>
+        <div class="mod-ctrl">
+          <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(item.path)}" title="Reveal in Explorer">
+            <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>
+          <label class="geo-switch">
+            <input type="checkbox" data-toggle-kind="${item.kind}" data-toggle-name="${esc(item.name)}" ${item.enabled ? "checked" : ""}>
+            <span class="geo-track"></span>
+          </label>
+        </div>
+      </div>`;
+  }
+
+  function fmtCompact(n) {
+    const v = Number(n || 0);
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+    if (v >= 10_000) return `${(v / 1_000).toFixed(1)}K`;
+    return v.toLocaleString("en-US");
+  }
+
+  async function loadHubCatalog(page = 1) {
+    state.hub.loading = true;
+    state.hub.error = "";
+    state.hub.page = page;
+    renderMods();
+    const res = await callApi(
+      "browse_hub_mods",
+      state.modsQuery.trim(),
+      state.hub.category,
+      "",
+      state.hub.sort,
+      page,
+      24
+    );
+    state.hub.loading = false;
+    state.hub.loaded = true;
+    state.hub.hubUrl = res.hub_url || (state.data && state.data.settings && state.data.settings.hub_url) || "https://vise.website";
+    if (res.ok) {
+      state.hub.items = res.items || [];
+      state.hub.page = res.page || 1;
+      state.hub.pages = res.pages || 1;
+      state.hub.total = res.total || 0;
+      state.hub.error = "";
+    } else {
+      state.hub.items = [];
+      state.hub.error = res.error || "Could not reach Mod Hub.";
+    }
+    if (state.modsFilter === "browse") renderMods();
+  }
+
+  async function installFromHub(slug) {
+    const item = state.hub.items.find((m) => m.slug === slug);
+    if (!item) return;
+    if (!activeRunner()) {
+      showToast("Select a GTA VI runner installation on Play first.", "warn");
+      return;
+    }
+    tickSound(620);
+    state.hub.installingSlug = slug;
+    renderMods();
+    const res = await callApi("install_hub_mod", item.slug, item.download_url, item.sha256, item.file_name);
+    if (!res.ok) {
+      state.hub.installingSlug = "";
+      showToast(res.error || "Install failed", "error");
+      renderMods();
+    }
+  }
+
+  function renderHubCatalog() {
+    const listEl = $("#mod-list");
+    const footEl = $("#mods-foot");
+    const h = state.hub;
+    const typeLabels = { script: "LUAU", plugin: "ASI", preset: "VPATCH", texture: "TEXTURE", pack: "PACK" };
+
+    if (h.loading && !h.items.length) {
+      listEl.innerHTML = `<div class="empty-block"><strong>Loading vise.website catalog...</strong>Fetching SHA-256 verified mod listings.</div>`;
+      footEl.innerHTML = `<span>Source: ${esc(h.hubUrl)}</span><span>SHA-256 verified downloads</span>`;
+      return;
+    }
+
+    if (h.error) {
+      listEl.innerHTML = `
+        <div class="empty-block">
+          <strong>Could not reach ${esc(h.hubUrl)}</strong>
+          <div>${esc(h.error)}</div>
+          <div class="hub-empty-actions">
+            <button type="button" class="btn-white btn-xs" id="btn-hub-retry">Retry</button>
+            <button type="button" class="btn-outline btn-xs" id="btn-hub-prefs">Hub URL Settings</button>
+            <button type="button" class="btn-outline btn-xs" data-external="${esc(h.hubUrl)}">Open in Browser</button>
+          </div>
+        </div>`;
+      const retry = $("#btn-hub-retry");
+      if (retry) retry.onclick = () => loadHubCatalog(1);
+      const prefsBtn = $("#btn-hub-prefs");
+      if (prefsBtn) prefsBtn.onclick = openPreferencesModal;
+      footEl.innerHTML = `<span>Source: ${esc(h.hubUrl)}</span><span>Offline / unreachable</span>`;
+      return;
+    }
+
+    if (!h.items.length) {
+      listEl.innerHTML = `<div class="empty-block"><strong>No mods matched</strong>Try clearing your search or choosing another category.</div>`;
+      footEl.innerHTML = `<span>0 mods matched</span><span>Source: ${esc(h.hubUrl)}</span>`;
+      return;
+    }
+
+    const cards = h.items
+      .map((m) => {
+        const tLbl = typeLabels[m.mod_type] || "MOD";
+        const isInstalling = h.installingSlug === m.slug;
+        const hasNative = Array.isArray(m.risk_flags) && m.risk_flags.includes("native_binary");
+        const thumb = m.cover_url
+          ? `<img src="${esc(m.cover_url)}" alt="${esc(m.title)}" loading="lazy">`
+          : `<div class="hub-thumb-fallback">${esc(tLbl)}</div>`;
+        const btnText = isInstalling ? "Installing..." : m.installed ? "Reinstall" : "Install";
+        const btnCls = m.installed ? "btn-outline btn-xs hub-install-btn" : "btn-white btn-xs hub-install-btn";
+        return `
+          <div class="hub-card" data-hub-slug="${esc(m.slug)}">
+            <div class="hub-thumb">
+              ${thumb}
+              <span class="hub-type-tag ${hasNative ? "is-native" : ""}" title="${hasNative ? "Native C++ ASI plugin" : tLbl}">${esc(tLbl)}</span>
+            </div>
+            <div class="hub-info">
+              <div class="hub-top">
+                <h4 class="hub-title" title="${esc(m.title)}">${esc(m.title)}</h4>
+                <span class="hub-ver">v${esc(m.latest_version || "1.0")}</span>
+              </div>
+              <p class="hub-summary">${esc(m.summary)}</p>
+              <div class="hub-bottom">
+                <div class="hub-meta">
+                  <span>${esc(m.author_display || m.author)}${m.verified_author ? ' <span class="hub-verified" title="Verified creator">✓</span>' : ""}</span>
+                  <span>↓ ${fmtCompact(m.downloads)}</span>
+                  <span>${esc(m.size_label || "")}</span>
+                </div>
+                <div class="hub-actions">
+                  ${m.installed ? '<span class="hub-installed-tag">Installed</span>' : ""}
+                  <button type="button" class="${btnCls}" data-hub-install="${esc(m.slug)}" ${isInstalling ? "disabled" : ""}>${btnText}</button>
+                  <button type="button" class="icon-btn" data-external="${esc(m.page_url)}" title="View on vise.website">
+                    <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    const pager =
+      h.pages > 1
+        ? `<div class="hub-pager">
+             <button type="button" class="btn-outline btn-xs" id="hub-prev" ${h.page <= 1 ? "disabled" : ""}>Prev</button>
+             <span class="mono-path">Page ${h.page} / ${h.pages}</span>
+             <button type="button" class="btn-outline btn-xs" id="hub-next" ${h.page >= h.pages ? "disabled" : ""}>Next</button>
+           </div>`
+        : "";
+
+    listEl.innerHTML = `<div class="hub-grid">${cards}</div>${pager}`;
+    const prev = $("#hub-prev");
+    if (prev) prev.onclick = () => loadHubCatalog(h.page - 1);
+    const next = $("#hub-next");
+    if (next) next.onclick = () => loadHubCatalog(h.page + 1);
+
+    footEl.innerHTML = `<span>${fmtCompact(h.total)} mod${h.total === 1 ? "" : "s"} on ${esc(h.hubUrl)}</span><span>1-click installs verify SHA-256 automatically</span>`;
+  }
+
+  function renderMods() {
+    const active = activeRunner();
+    const isBrowse = state.modsFilter === "browse";
+    const hubCtrls = $("#hub-controls");
+    if (hubCtrls) hubCtrls.hidden = !isBrowse;
+    const searchEl = $("#mods-search");
+    if (searchEl) {
+      searchEl.placeholder = isBrowse ? "Search vise.website..." : "Search mods and scripts...";
+    }
+
+    const userPlugins = state.mods.plugins.filter((p) => !p.is_core);
+    const corePlugins = state.mods.plugins.filter((p) => p.is_core);
+    const scripts = state.mods.scripts;
+
+    $("#mods-sub").textContent = isBrowse
+      ? `Browse & install SHA-256 verified mods directly into ${active ? active.title : "your active runner"}`
+      : active
+      ? `${active.title}  ·  ${userPlugins.length} user mods  ·  ${scripts.length} scripts  ·  ${corePlugins.length} core VISE modules`
+      : "Select an installation on Play to manage mods.";
+
+    if (isBrowse) {
+      renderHubCatalog();
+      syncInputGlyphs();
+      return;
+    }
+
+    const q = state.modsQuery.trim().toLowerCase();
+    const matches = (item) => !q || item.name.toLowerCase().includes(q);
+
+    const listEl = $("#mod-list");
+    if (!active) {
+      listEl.innerHTML = `<div class="empty-block"><strong>No installation selected</strong>Choose a runner folder on the Play page first.</div>`;
+      $("#mods-foot").textContent = "";
+      return;
+    }
+
+    let html = "";
+    if (state.modsFilter === "all") {
+      const userGroup = [...userPlugins, ...scripts].filter(matches);
+      const coreGroup = corePlugins.filter(matches);
+      if (userGroup.length) {
+        html += `<div class="mod-group-head"><span>User Mods &amp; Scripts</span><span>${userGroup.length}</span></div>`;
+        html += userGroup.map(renderModRow).join("");
+      }
+      if (coreGroup.length) {
+        html += `<div class="mod-group-head"><span>Core VISE Modules</span><span>${coreGroup.length}</span></div>`;
+        html += coreGroup.map(renderModRow).join("");
+      }
+    } else if (state.modsFilter === "user") {
+      const rows = userPlugins.filter(matches);
+      if (rows.length) html = rows.map(renderModRow).join("");
+    } else if (state.modsFilter === "script") {
+      const rows = scripts.filter(matches);
+      if (rows.length) html = rows.map(renderModRow).join("");
+    } else if (state.modsFilter === "core") {
+      const rows = corePlugins.filter(matches);
+      if (rows.length) html = rows.map(renderModRow).join("");
+    }
+
+    if (!html) {
+      html = q
+        ? `<div class="empty-block"><strong>No matching items</strong>Try clearing your search or switching filters.</div>`
+        : `<div class="empty-block"><strong>Nothing installed in this category</strong>Drag and drop any .asi, .luau, .dgtex, .vpatch.json, or .zip onto this window to install.</div>`;
+    }
+    listEl.innerHTML = html;
+
+    const all = [...state.mods.plugins, ...scripts];
+    const enabledCount = all.filter((x) => x.enabled).length;
+    $("#mods-foot").innerHTML = `<span>${enabledCount} of ${all.length} enabled</span><span>Drag &amp; drop mod files anywhere to install</span>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Page 3: PRESETS
+  // ---------------------------------------------------------------------------
+
+  async function loadPresets() {
+    const res = await callApi("get_presets");
+    if (res.ok) {
+      state.presets = { presets: res.presets || [], conflicts: res.conflicts || [] };
+      renderPresets();
+    }
+  }
+
+  function renderPresets() {
+    const { presets, conflicts } = state.presets;
+    const card = $("#conflict-card");
+    card.hidden = conflicts.length === 0;
+    if (conflicts.length > 0) {
+      $("#conflict-summary").textContent = `${conflicts.length} overlapping patch conflict${conflicts.length === 1 ? "" : "s"}`;
+      $("#conflict-list").hidden = !state.conflictsExpanded;
+      $("#btn-toggle-conflicts").textContent = state.conflictsExpanded ? "Hide" : "Inspect";
+      $("#conflict-list").innerHTML = conflicts
+        .map(
+          (c) => `<div class="conflict-item"><strong>${esc(c.target)}</strong> · <code>${esc(c.path)}</code> (${esc(c.field)}) — ${esc(c.mod_a)} vs ${esc(c.mod_b)}</div>`
+        )
+        .join("");
+    }
+
+    const wrap = $("#preset-groups");
+    if (!presets.length) {
+      wrap.innerHTML = `<div class="empty-block"><strong>No XML tuning presets found</strong>Place preset packs in <code>mods/patches/</code> or drop a preset archive onto this window.</div>`;
+      return;
+    }
+
+    const groups = new Map();
+    presets.forEach((p) => {
+      const key = p.group || "__independent__";
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(p);
+    });
+
+    wrap.innerHTML = Array.from(groups.entries())
+      .map(([group, items]) => {
+        const isRadio = group !== "__independent__";
+        const tiles = items
+          .map(
+            (p) => `
+            <div class="preset-tile ${p.enabled ? "enabled" : ""}">
+              <div class="preset-tile-top">
+                <div>
+                  <h4>${esc(p.title)}</h4>
+                  <p>${esc(p.description || p.relative_dir)}</p>
+                </div>
+                <label class="geo-switch">
+                  <input type="checkbox" data-preset-id="${esc(p.id)}" ${p.enabled ? "checked" : ""}>
+                  <span class="geo-track"></span>
+                </label>
+              </div>
+              <div class="preset-meta">
+                <span>${p.patch_count} patch${p.patch_count === 1 ? "" : "es"}</span>
+                ${p.missing_patches && p.missing_patches.length ? `<span class="warn-text">${p.missing_patches.length} missing</span>` : ""}
+              </div>
+            </div>`
+          )
+          .join("");
+        return `
+          <div class="preset-group">
+            <div class="preset-group-head">
+              <h3>${esc(isRadio ? group : "Independent Presets")}</h3>
+              <span>${isRadio ? "Choose one" : "Mix & match"}</span>
+            </div>
+            <div class="preset-grid">${tiles}</div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Page 4: CONFIG (vise.ini)
+  // ---------------------------------------------------------------------------
+
+  async function loadConfig() {
+    const res = await callApi("get_config");
+    if (res.ok) {
+      state.config = res;
+      state.guidedDraft = { ...(res.values || {}) };
+      state.rawDraft = res.raw || "";
+      state.configDirty = false;
+      renderConfig();
+    }
+  }
+
+  function updateDirtyUI() {
+    $("#btn-config-save").hidden = !state.configDirty;
+    $("#btn-config-revert").hidden = !state.configDirty;
+    $("#dot-dirty").hidden = !state.configDirty;
+    renderGlobal();
+  }
+
+  function renderConfig() {
+    const cfg = state.config;
+    $("#btn-config-save").hidden = !state.configDirty;
+    $("#btn-config-revert").hidden = !state.configDirty;
+    $("#dot-dirty").hidden = !state.configDirty;
+
+    if (!cfg || !cfg.has_runner) {
+      $("#config-guided-groups").innerHTML = `<div class="empty-block"><strong>No installation selected</strong>Select a runner folder on Play first.</div>`;
+      $("#raw-ini-path").textContent = "vise.ini";
+      $("#raw-ini-editor").value = "";
+      return;
+    }
+
+    $("#raw-ini-path").textContent = cfg.path;
+    if ($("#raw-ini-editor").value !== state.rawDraft) {
+      $("#raw-ini-editor").value = state.rawDraft;
+    }
+
+    const groups = new Map();
+    (cfg.fields || []).forEach((f) => {
+      if (!groups.has(f.group)) groups.set(f.group, []);
+      groups.get(f.group).push(f);
+    });
+
+    $("#config-guided-groups").innerHTML = Array.from(groups.entries())
+      .map(([group, fields]) => {
+        const rows = fields
+          .map((f) => {
+            const k = `${f.section}.${f.key}`;
+            const cur = state.guidedDraft[k] ?? f.default;
+            let ctrl = "";
+            if (f.kind === "bool") {
+              const checked = ["true", "1", "yes", "on"].includes(String(cur).toLowerCase());
+              ctrl = `<label class="geo-switch"><input type="checkbox" data-ini-key="${esc(k)}" ${checked ? "checked" : ""}><span class="geo-track"></span></label>`;
+            } else if (f.kind === "select") {
+              const opts = f.options.includes(cur) ? f.options : [...f.options, cur];
+              ctrl = `<select class="ctrl-input" data-ini-key="${esc(k)}">${opts
+                .map((o) => `<option value="${esc(o)}" ${o === cur ? "selected" : ""}>${esc(o)}</option>`)
+                .join("")}</select>`;
+            } else {
+              ctrl = `<input type="number" class="ctrl-input" data-ini-key="${esc(k)}" min="${f.min}" max="${f.max}" value="${esc(cur)}">`;
+            }
+            return `
+              <div class="cfg-row">
+                <div>
+                  <div class="cfg-title">${esc(f.title)}</div>
+                  <div class="cfg-desc">${esc(f.description)}</div>
+                </div>
+                ${ctrl}
+              </div>`;
+          })
+          .join("");
+        return `<div class="cfg-group"><h3>${esc(group)}</h3>${rows}</div>`;
+      })
+      .join("");
+  }
+
+  async function saveConfig() {
+    if (!state.config || !state.config.has_runner) return;
+    const res =
+      state.configSubtab === "raw"
+        ? await callApi("save_config_raw", state.rawDraft)
+        : await callApi("save_config_guided", state.guidedDraft);
+    if (res.ok) {
+      state.config = res.config;
+      state.guidedDraft = { ...(res.config.values || {}) };
+      state.rawDraft = res.config.raw || "";
+      state.configDirty = false;
+      renderConfig();
+      renderGlobal();
+      showToast("Saved vise.ini", "success");
+    } else {
+      showToast(res.error || "Could not save vise.ini", "error");
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Page 5: LOGS
+  // ---------------------------------------------------------------------------
+
+  async function loadLogs() {
+    const res = await callApi("get_logs");
+    if (res.ok) {
+      state.logs = res;
+      renderLogs();
+    }
+  }
+
+  function renderLogs() {
+    const term = $("#log-terminal");
+    const foot = $("#log-footer");
+    if (!state.logs.exists) {
+      term.innerHTML = `<div class="empty-block"><strong>No vise.log found</strong>Launch the game once with VISE enabled to generate diagnostic logs.</div>`;
+      foot.textContent = state.logs.path || "";
+      return;
+    }
+
+    const q = state.logsQuery.trim().toLowerCase();
+    const lines = (state.logs.lines || []).filter((l) => {
+      if (state.logsLevel !== "ALL" && l.level !== state.logsLevel) return false;
+      if (q && !l.raw.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (!lines.length) {
+      term.innerHTML = `<div class="empty-block"><strong>No matching log entries</strong>Clear your search or filter.</div>`;
+    } else {
+      term.innerHTML = lines
+        .map(
+          (l) => `
+          <div class="log-line ${esc(l.level)}">
+            <span class="log-num">${l.number}</span>
+            <span class="log-lvl ${esc(l.level)}">${esc(l.level)}</span>
+            <span class="log-msg">${l.plugin ? `<span class="log-plugin">[${esc(l.plugin)}]</span>` : ""}${esc(l.message || l.raw)}</span>
+          </div>`
+        )
+        .join("");
+      term.scrollTop = term.scrollHeight;
+    }
+
+    const s = state.logs.summary || {};
+    foot.innerHTML = `<span>${lines.length} shown · ${s.ERROR || 0} errors · ${s.WARN || 0} warnings</span><span class="mono-path">${esc(state.logs.path)}</span>`;
+  }
+
+  function setLiveTail(enabled) {
+    state.logsLive = Boolean(enabled);
+    if (state.logsTimer) {
+      clearInterval(state.logsTimer);
+      state.logsTimer = null;
+    }
+    if (state.logsLive && state.page === "logs") {
+      state.logsTimer = setInterval(loadLogs, 1500);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Activity Drawer & Modals
+  // ---------------------------------------------------------------------------
+
+  function renderActivity() {
+    const list = $("#activity-list");
+    const items = (state.data && state.data.activity) || [];
+    if (!items.length) {
+      list.innerHTML = `<div class="empty-block" style="padding:28px 12px">No activity logged yet.</div>`;
+      return;
+    }
+    list.innerHTML = items
+      .slice()
+      .reverse()
+      .map(
+        (e) => `<div class="act-row ${esc(e.level)}"><span class="act-time">${esc(e.time)}</span>${esc(e.message)}</div>`
+      )
+      .join("");
+  }
+
+  function toggleDrawer(forceOpen) {
+    const drawer = $("#activity-drawer");
+    const backdrop = $("#drawer-backdrop");
+    const next = typeof forceOpen === "boolean" ? forceOpen : !drawer.classList.contains("open");
+    drawer.classList.toggle("open", next);
+    backdrop.hidden = !next;
+    clearGamepadFocus();
+    syncInputGlyphs();
+  }
+
+  function openModal(title, bodyHtml, buttons = []) {
+    $("#modal-title").textContent = title;
+    $("#modal-body").innerHTML = bodyHtml;
+    const footer = $("#modal-footer");
+    footer.innerHTML = "";
+    buttons.forEach((b) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = b.cls || "btn-outline";
+      btn.textContent = b.label;
+      btn.onclick = b.onClick;
+      footer.appendChild(btn);
+    });
+    $("#modal-backdrop").hidden = false;
+    clearGamepadFocus();
+    syncInputGlyphs();
+  }
+
+  function closeModal() {
+    $("#modal-backdrop").hidden = true;
+    clearGamepadFocus();
+    syncInputGlyphs();
+  }
+
+  function showReleaseNotes() {
+    const rel = state.data && state.data.release;
+    if (!rel) {
+      callApi("check_updates");
+      return;
+    }
+    openModal(`VISE ${rel.tag} Release Notes`, rel.notes_html, [
+      { label: "Open on GitHub", cls: "btn-outline", onClick: () => callApi("open_external_url", rel.html_url) },
+      { label: "Close", cls: "btn-white", onClick: closeModal },
+    ]);
+  }
+
+  function openPreferencesModal() {
+    const curTheme = (state.data && state.data.settings.theme) || "vice-dusk";
+    const autoCheck = state.data ? Boolean(state.data.settings.auto_check_updates) : true;
+    const hubUrl = (state.data && state.data.settings.hub_url) || "https://vise.website";
+    openModal(
+      "Preferences",
+      `
+      <div class="cfg-row" style="padding-top:2px">
+        <div>
+          <div class="cfg-title">Theme</div>
+          <div class="cfg-desc">Matches vise.website Vice Dusk and Midnight palettes.</div>
+        </div>
+        <select class="ctrl-input" id="pref-theme">
+          <option value="vice-dusk" ${curTheme === "vice-dusk" ? "selected" : ""}>Vice Dusk</option>
+          <option value="midnight" ${curTheme === "midnight" ? "selected" : ""}>Midnight</option>
+        </select>
+      </div>
+      <div class="cfg-row">
+        <div>
+          <div class="cfg-title">Check for updates on startup</div>
+          <div class="cfg-desc">Checks GitHub for new VISE and VISE Manager releases automatically.</div>
+        </div>
+        <label class="geo-switch">
+          <input type="checkbox" id="pref-auto" ${autoCheck ? "checked" : ""}>
+          <span class="geo-track"></span>
+        </label>
+      </div>
+      <div class="cfg-row">
+        <div>
+          <div class="cfg-title">Subtle UI click sounds</div>
+          <div class="cfg-desc">Soft mechanical click audio on navigation and toggles.</div>
+        </div>
+        <label class="geo-switch">
+          <input type="checkbox" id="pref-sounds" ${state.uiSounds ? "checked" : ""}>
+          <span class="geo-track"></span>
+        </label>
+      </div>
+      <div class="cfg-row">
+        <div>
+          <div class="cfg-title">Mod Hub URL</div>
+          <div class="cfg-desc">Catalog server used by Mods → Browse Hub.</div>
+        </div>
+        <input type="url" class="ctrl-input" id="pref-hub-url" value="${esc(hubUrl)}" placeholder="https://vise.website" style="min-width:210px">
+      </div>
+      <div class="cfg-row" style="border-bottom:none">
+        <div>
+          <div class="cfg-title">Settings folder</div>
+          <div class="cfg-desc">Open the folder storing manager-settings.json.</div>
+        </div>
+        <button type="button" class="btn-outline btn-xs" id="pref-open-dir">Open Folder</button>
+      </div>
+      `,
+      [{ label: "Done", cls: "btn-white", onClick: closeModal }]
+    );
+
+    $("#pref-theme").onchange = async (e) => {
+      const res = await callApi("update_preferences", { theme: e.target.value });
+      if (res.ok) {
+        state.data = res.state;
+        renderGlobal();
+      }
+    };
+    $("#pref-auto").onchange = async (e) => {
+      const res = await callApi("update_preferences", { auto_check_updates: e.target.checked });
+      if (res.ok) state.data = res.state;
+    };
+    $("#pref-sounds").onchange = (e) => {
+      state.uiSounds = e.target.checked;
+      localStorage.setItem("vise_ui_sounds", state.uiSounds ? "1" : "0");
+      if (state.uiSounds) tickSound(600);
+    };
+    $("#pref-hub-url").onchange = async (e) => {
+      const res = await callApi("update_preferences", { hub_url: e.target.value });
+      if (res.ok) {
+        state.data = res.state;
+        state.hub.loaded = false;
+        showToast(`Mod Hub set to ${res.state.settings.hub_url}`, "info");
+        if (state.page === "mods" && state.modsFilter === "browse") loadHubCatalog(1);
+      } else {
+        showToast(res.error || "Invalid Hub URL", "error");
+      }
+    };
+    $("#pref-open-dir").onclick = () => callApi("open_settings_folder");
+  }
+
+  function confirmUninstall(install) {
+    openModal(
+      "Uninstall VISE",
+      `<p style="margin-top:0">Remove VISE runtime DLLs from <strong>${esc(install.title)}</strong>?</p>
+       <p>Your <code>vise.ini</code>, user plugins, Luau scripts, and <code>mods/</code> folder remain preserved, and any backed-up <code>xinput1_4.dll</code> will be restored.</p>`,
+      [
+        { label: "Cancel", cls: "btn-outline", onClick: closeModal },
+        {
+          label: "Uninstall",
+          cls: "btn-danger",
+          onClick: async () => {
+            closeModal();
+            const res = await callApi("uninstall_runner", install.id);
+            if (!res.ok && res.error) showToast(res.error, "error");
+          },
+        },
+      ]
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Navigation & Actions
+  // ---------------------------------------------------------------------------
+
+  async function refreshActivePage() {
+    if (state.page === "mods") await loadMods();
+    else if (state.page === "presets") await loadPresets();
+    else if (state.page === "config") await loadConfig();
+    else if (state.page === "logs") await loadLogs();
+  }
+
+  async function switchPage(targetPage, { silent = false } = {}) {
+    if (!PAGES.includes(targetPage)) return;
+    const prevIdx = PAGES.indexOf(state.page);
+    const nextIdx = PAGES.indexOf(targetPage);
+    const goingLeft = nextIdx < prevIdx;
+
+    if (!silent && prevIdx !== nextIdx) tickSound(goingLeft ? 460 : 540);
+    state.page = targetPage;
+    clearGamepadFocus();
+
+    $("#app-shell").classList.toggle("inner-mode", targetPage !== "play");
+    $$(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.page === targetPage));
+    $$(".page").forEach((sec) => {
+      sec.classList.remove("active", "from-left", "initial-boot");
+      if (sec.id === `page-${targetPage}`) {
+        if (goingLeft) sec.classList.add("from-left");
+        sec.classList.add("active");
+      }
+    });
+
+    updateNavUnderline();
+    renderGlobal();
+    await refreshActivePage();
+    setLiveTail(targetPage === "logs" && state.logsLive);
+  }
+
+  function cyclePage(delta) {
+    const idx = PAGES.indexOf(state.page);
+    const next = (idx + delta + PAGES.length) % PAGES.length;
+    switchPage(PAGES[next]);
+  }
+
+  async function selectRunner(id) {
+    tickSound(560);
+    const keepFocus = state.inputMode !== "keyboard";
+    const res = await callApi("select_runner", id);
+    if (res.ok) {
+      state.data = res.state;
+      state.hub.loaded = false;
+      renderGlobal();
+      await refreshActivePage();
+      if (state.page === "mods" && state.modsFilter === "browse") loadHubCatalog(1);
+      if (keepFocus && state.page === "play") {
+        const el = document.querySelector(`#install-menu .install-item[data-select-runner="${CSS.escape(id)}"]`);
+        if (el) focusElement(el);
+      }
+    }
+  }
+
+  async function addCustomRunner() {
+    const res = await callApi("add_custom_runner_dialog");
+    if (res.cancelled) return;
+    if (res.ok) {
+      state.data = res.state;
+      state.hub.loaded = false;
+      renderGlobal();
+      await refreshActivePage();
+      if (state.page === "mods" && state.modsFilter === "browse") loadHubCatalog(1);
+      showToast("Added runner folder", "success");
+    } else if (res.error) {
+      showToast(res.error, "error");
+    }
+  }
+
+  async function runUpdate(runnerId, force = false) {
+    tickSound(600);
+    const res = await callApi("update_runner", runnerId, force);
+    if (!res.ok && res.error) showToast(res.error, "error");
+  }
+
+  async function runLaunch(runnerId) {
+    tickSound(660);
+    const res = await callApi("launch_runner", runnerId);
+    if (res.ok) showToast(`Launched ${res.exe}`, "success");
+    else showToast(res.error || "Could not launch runner", "error");
+  }
+
+  async function copyPath(text) {
+    tickSound(580);
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Path copied", "info");
+    } catch (_) {}
+  }
+
+  async function handleDroppedFiles(fileList) {
+    if (!activeRunner()) return;
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    let total = 0;
+    for (const file of files) {
+      const b64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || "");
+          resolve(result.includes(",") ? result.split(",")[1] : result);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      const res = await callApi("install_mod_upload", file.name, b64, true);
+      if (res.ok) {
+        total += (res.installed || []).length;
+        state.mods = { plugins: res.mods.plugins || [], scripts: res.mods.scripts || [] };
+        state.data = res.state;
+      } else {
+        showToast(`${file.name}: ${res.error || "Install failed"}`, "error");
+      }
+    }
+    if (total > 0) {
+      renderGlobal();
+      renderMods();
+      showToast(`Installed ${total} file${total === 1 ? "" : "s"}`, "success");
+    }
+  }
+
+  window.__viseEvent = (event, payload) => {
+    if (event === "state" && payload) {
+      state.data = payload;
+      renderGlobal();
+      refreshActivePage();
+    } else if (event === "busy" && payload && state.data) {
+      state.data.busy = payload.busy;
+      state.data.busy_label = payload.label;
+      renderGlobal();
+    } else if (event === "activity" && payload && state.data) {
+      state.data.activity = [...(state.data.activity || []), payload].slice(-250);
+      renderActivity();
+    } else if (event === "toast" && payload) {
+      showToast(payload.message, payload.tone || "info");
+    } else if (event === "hub_installed" && payload) {
+      state.hub.installingSlug = "";
+      state.hub.items = state.hub.items.map((m) =>
+        m.slug === payload.slug ? { ...m, installed: true } : m
+      );
+      if (state.page === "mods") loadMods();
+    } else if (event === "hub_install_failed" && payload) {
+      state.hub.installingSlug = "";
+      if (state.page === "mods" && state.modsFilter === "browse") renderMods();
+    }
+  };
+
+  function bindEvents() {
+    $("#win-min").onclick = () => callApi("window_minimize");
+    $("#win-max").onclick = () => callApi("window_toggle_maximize");
+    $("#win-close").onclick = () => callApi("window_close");
+
+    // Topbar Nav
+    $("#nav-prev").onclick = () => cyclePage(-1);
+    $("#nav-next").onclick = () => cyclePage(1);
+    $$(".nav-tab").forEach((btn) => {
+      btn.onclick = () => switchPage(btn.dataset.page);
+    });
+    $("#btn-activity").onclick = () => {
+      tickSound(480);
+      toggleDrawer();
+    };
+    $("#btn-open-prefs").onclick = () => {
+      tickSound(500);
+      openPreferencesModal();
+    };
+
+    // Self-update strip
+    $("#btn-apply-self-update").onclick = () => callApi("apply_manager_update");
+    $("#btn-dismiss-self-update").onclick = async () => {
+      const res = await callApi("dismiss_manager_update");
+      if (res.ok) {
+        state.data = res.state;
+        renderGlobal();
+      }
+    };
+
+    // Play page controls
+    $("#btn-rescan").onclick = async () => {
+      tickSound(500);
+      const res = await callApi("refresh_runners");
+      if (res.ok) {
+        state.data = res.state;
+        renderGlobal();
+      }
+    };
+    $("#btn-add-folder").onclick = addCustomRunner;
+    $("#btn-update-all").onclick = () => callApi("update_all_runners");
+    $("#install-menu").onclick = (e) => {
+      const item = e.target.closest("[data-select-runner]");
+      if (item) selectRunner(item.dataset.selectRunner);
+    };
+    $("#quick-stats").onclick = async (e) => {
+      const btn = e.target.closest("[data-jump]");
+      if (!btn) return;
+      if (btn.dataset.modFilter) {
+        state.modsFilter = btn.dataset.modFilter;
+        $$("#mods-filter .sub-tab").forEach((b) => b.classList.toggle("active", b.dataset.filter === state.modsFilter));
+      }
+      await switchPage(btn.dataset.jump);
+    };
+
+    // Onboarding stepper
+    $("#ob-prev").onclick = () => {
+      if (state.onboardingStep > 0) {
+        state.onboardingStep -= 1;
+        tickSound(460);
+        renderOnboarding();
+      }
+    };
+    $("#ob-next").onclick = () => {
+      if (state.onboardingStep < ONBOARDING_STEPS.length - 1) {
+        state.onboardingStep += 1;
+        tickSound(540);
+        renderOnboarding();
+      } else {
+        addCustomRunner();
+      }
+    };
+    $("#ob-dots").onclick = (e) => {
+      const dot = e.target.closest("[data-step]");
+      if (!dot) return;
+      state.onboardingStep = Number(dot.dataset.step);
+      tickSound(520);
+      renderOnboarding();
+    };
+
+    // Mods page
+    $("#btn-open-mods-folder").onclick = () => {
+      const act = activeRunner();
+      if (act) callApi("open_path", act.runner_dir);
+    };
+    $("#btn-browse-mod").onclick = async () => {
+      const res = await callApi("browse_and_install_mod");
+      if (res.cancelled) return;
+      if (res.mods) state.mods = { plugins: res.mods.plugins || [], scripts: res.mods.scripts || [] };
+      if (res.state) state.data = res.state;
+      renderGlobal();
+      renderMods();
+      if (res.installed && res.installed.length) showToast(`Installed ${res.installed.length} file(s)`, "success");
+      if (res.errors && res.errors.length) showToast(res.errors[0], "error");
+    };
+    $("#mods-filter").onclick = (e) => {
+      const btn = e.target.closest("[data-filter]");
+      if (!btn) return;
+      tickSound(500);
+      state.modsFilter = btn.dataset.filter;
+      $$("#mods-filter .sub-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      clearGamepadFocus();
+      if (state.modsFilter === "browse" && !state.hub.loaded && !state.hub.loading) {
+        loadHubCatalog(1);
+      } else {
+        renderMods();
+      }
+    };
+    $("#hub-category").onchange = (e) => {
+      state.hub.category = e.target.value;
+      loadHubCatalog(1);
+    };
+    $("#hub-sort").onchange = (e) => {
+      state.hub.sort = e.target.value;
+      loadHubCatalog(1);
+    };
+    $("#btn-hub-refresh").onclick = () => {
+      tickSound(500);
+      loadHubCatalog(state.hub.page || 1);
+    };
+    $("#mods-search").oninput = (e) => {
+      state.modsQuery = e.target.value;
+      if (state.modsFilter === "browse") {
+        clearTimeout(state.hubSearchTimer);
+        state.hubSearchTimer = setTimeout(() => loadHubCatalog(1), 240);
+      } else {
+        renderMods();
+      }
+    };
+    $("#mod-list").addEventListener("change", async (e) => {
+      const input = e.target.closest("[data-toggle-kind]");
+      if (!input) return;
+      tickSound(input.checked ? 600 : 420);
+      const method = input.dataset.toggleKind === "plugin" ? "toggle_plugin" : "toggle_script";
+      const res = await callApi(method, input.dataset.toggleName, input.checked);
+      if (res.ok) {
+        state.mods = { plugins: res.mods.plugins || [], scripts: res.mods.scripts || [] };
+        state.data = res.state;
+        renderGlobal();
+        renderMods();
+      } else {
+        input.checked = !input.checked;
+        showToast(res.error || "Toggle failed", "error");
+      }
+    });
+    $("#mod-list").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-reveal-file]");
+      if (btn) callApi("reveal_file", btn.dataset.revealFile);
+      const instBtn = e.target.closest("[data-hub-install]");
+      if (instBtn) installFromHub(instBtn.dataset.hubInstall);
+    });
+
+    // Presets page
+    $("#btn-open-presets-folder").onclick = () => {
+      const act = activeRunner();
+      if (act) callApi("open_path", `${act.runner_dir}\\mods`);
+    };
+    $("#conflict-toggle").onclick = () => {
+      state.conflictsExpanded = !state.conflictsExpanded;
+      renderPresets();
+    };
+    $("#preset-groups").addEventListener("change", async (e) => {
+      const input = e.target.closest("[data-preset-id]");
+      if (!input) return;
+      tickSound(input.checked ? 600 : 420);
+      const res = await callApi("toggle_preset", input.dataset.presetId, input.checked);
+      if (res.ok) {
+        state.presets = { presets: res.data.presets || [], conflicts: res.data.conflicts || [] };
+        state.data = res.state;
+        renderGlobal();
+        renderPresets();
+      } else {
+        input.checked = !input.checked;
+        showToast(res.error || "Failed to update preset", "error");
+      }
+    });
+
+    // Config page
+    $("#config-mode-tabs").onclick = (e) => {
+      const btn = e.target.closest("[data-subtab]");
+      if (!btn) return;
+      tickSound(500);
+      state.configSubtab = btn.dataset.subtab;
+      $$("#config-mode-tabs .sub-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      $$(".subview").forEach((v) => v.classList.toggle("active", v.id === `subview-${state.configSubtab}`));
+    };
+    $("#config-guided-groups").addEventListener("change", (e) => {
+      const el = e.target.closest("[data-ini-key]");
+      if (!el) return;
+      state.guidedDraft[el.dataset.iniKey] = el.type === "checkbox" ? (el.checked ? "true" : "false") : el.value;
+      state.configDirty = true;
+      updateDirtyUI();
+    });
+    $("#raw-ini-editor").oninput = (e) => {
+      state.rawDraft = e.target.value;
+      state.configDirty = true;
+      updateDirtyUI();
+    };
+    $("#btn-open-ini-ext").onclick = () => {
+      if (state.config && state.config.path) callApi("open_path", state.config.path);
+    };
+    $("#btn-config-save").onclick = saveConfig;
+    $("#btn-config-revert").onclick = () => {
+      if (!state.config) return;
+      state.guidedDraft = { ...(state.config.values || {}) };
+      state.rawDraft = state.config.raw || "";
+      state.configDirty = false;
+      renderConfig();
+      renderGlobal();
+    };
+
+    // Logs page
+    $("#logs-level-filter").onclick = (e) => {
+      const btn = e.target.closest("[data-level]");
+      if (!btn) return;
+      tickSound(500);
+      state.logsLevel = btn.dataset.level;
+      $$("#logs-level-filter .sub-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      renderLogs();
+    };
+    $("#logs-search").oninput = (e) => {
+      state.logsQuery = e.target.value;
+      renderLogs();
+    };
+    $("#logs-live-toggle").onchange = (e) => setLiveTail(e.target.checked);
+    $("#btn-reload-logs").onclick = () => loadLogs();
+    $("#btn-export-bundle").onclick = async () => {
+      const res = await callApi("export_support_bundle");
+      if (res.cancelled) return;
+      if (res.ok) showToast(`Exported ${res.filename}`, "success");
+      else showToast(res.error || "Export failed", "error");
+    };
+
+    // Full-window drag & drop
+    const stage = $("#main-stage");
+    stage.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      state.dragDepth += 1;
+      const act = activeRunner();
+      if (act) {
+        $("#drop-overlay-title").textContent = act.title;
+        $("#drop-overlay").hidden = false;
+      }
+    });
+    stage.addEventListener("dragover", (e) => e.preventDefault());
+    stage.addEventListener("dragleave", () => {
+      state.dragDepth = Math.max(0, state.dragDepth - 1);
+      if (state.dragDepth === 0) $("#drop-overlay").hidden = true;
+    });
+    stage.addEventListener("drop", (e) => {
+      e.preventDefault();
+      state.dragDepth = 0;
+      $("#drop-overlay").hidden = true;
+      handleDroppedFiles(e.dataTransfer && e.dataTransfer.files);
+    });
+
+    // HUD prompts, Drawer, Modal, External links
+    $("#hud-check-updates").onclick = () => callApi("check_updates");
+    $("#hud-primary-hint").onclick = () => {
+      if (state.page === "play") {
+        const act = activeRunner();
+        if (act) runLaunch(act.id);
+      } else if (state.page === "config" && state.configDirty) {
+        saveConfig();
+      }
+    };
+    $("#btn-close-drawer").onclick = () => toggleDrawer(false);
+    $("#drawer-backdrop").onclick = () => toggleDrawer(false);
+    $("#btn-clear-activity").onclick = async () => {
+      await callApi("clear_activity");
+      if (state.data) state.data.activity = [];
+      renderActivity();
+    };
+    $("#modal-close").onclick = closeModal;
+    $("#modal-backdrop").onclick = (e) => {
+      if (e.target === $("#modal-backdrop")) closeModal();
+    };
+
+    document.addEventListener("click", (e) => {
+      const ext = e.target.closest("[data-external]");
+      if (ext) {
+        e.preventDefault();
+        callApi("open_external_url", ext.dataset.external);
+      }
+    });
+
+    // Keyboard navigation (authentic Q/E cycling, Enter to launch, Arrow keys on Play)
+    let lastMouseX = -1;
+    let lastMouseY = -1;
+    document.addEventListener("mousemove", (e) => {
+      if (state.inputMode !== "keyboard") {
+        if (lastMouseX >= 0 && Math.hypot(e.clientX - lastMouseX, e.clientY - lastMouseY) > 6) {
+          setInputMode("keyboard");
+        }
+      }
+      lastMouseX = e.clientX;
+      lastMouseY = e.clientY;
+    });
+
+    window.addEventListener("gamepadconnected", (e) => {
+      const kind = detectControllerKind(e.gamepad);
+      showToast(`${kind === "ps" ? "PlayStation" : "Controller"} connected — LB/RB or D-pad to navigate`, "info");
+      startGamepadPolling();
+    });
+    window.addEventListener("gamepaddisconnected", () => {
+      if (!activeGamepads().length) setInputMode("keyboard");
+    });
+    // Also detect already-connected controllers on startup
+    setInterval(startGamepadPolling, 1500);
+
+    document.addEventListener("keydown", (e) => {
+      setInputMode("keyboard");
+      const tag = (e.target && e.target.tagName) || "";
+      const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+      if (e.key === "Escape") {
+        closeModal();
+        toggleDrawer(false);
+        return;
+      }
+      if (e.key === "F5") {
+        e.preventDefault();
+        callApi("check_updates");
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "s" && state.page === "config" && state.configDirty) {
+        e.preventDefault();
+        saveConfig();
+        return;
+      }
+      if (typing || e.ctrlKey || e.altKey || e.metaKey) return;
+
+      const low = e.key.toLowerCase();
+      if (low === "q") {
+        e.preventDefault();
+        cyclePage(-1);
+      } else if (low === "e") {
+        e.preventDefault();
+        cyclePage(1);
+      } else if (e.key === "Enter" && state.page === "play" && $("#modal-backdrop").hidden && document.activeElement === document.body) {
+        const act = activeRunner();
+        if (act) runLaunch(act.id);
+      } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && state.page === "play" && $("#modal-backdrop").hidden) {
+        const installs = (state.data && state.data.installs) || [];
+        if (installs.length > 1) {
+          e.preventDefault();
+          const idx = installs.findIndex((i) => i.id === state.data.active_id);
+          const delta = e.key === "ArrowDown" ? 1 : -1;
+          const next = installs[(idx + delta + installs.length) % installs.length];
+          if (next) selectRunner(next.id);
+        }
+      }
+    });
+
+    $("#hud-secondary-hint").onclick = triggerSecondaryShortcut;
+    $("#hud-back-hint").onclick = triggerGamepadBack;
+
+    // Expose hook for preview/testing input mode glyphs
+    window.__viseSetInputMode = (mode) => {
+      setInputMode(mode);
+      if (mode !== "keyboard") {
+        const list = getFocusableList();
+        if (list.length) focusElement(list[0]);
+      }
+    };
+
+    window.addEventListener("resize", updateNavUnderline);
+  }
+
+  async function boot() {
+    bindEvents();
+    $("#page-play").classList.add("initial-boot");
+    const initial = await callApi("get_state");
+    if (initial && initial.app) {
+      state.data = initial;
+      renderGlobal();
+    }
+    requestAnimationFrame(updateNavUnderline);
+    setTimeout(updateNavUnderline, 120);
+  }
+
+  if (window.pywebview && window.pywebview.api) {
+    boot();
+  } else {
+    window.addEventListener("pywebviewready", boot, { once: true });
+    setTimeout(() => {
+      if (!state.data && window.pywebview && window.pywebview.api) boot();
+    }, 120);
+  }
+})();

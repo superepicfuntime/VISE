@@ -147,6 +147,20 @@ public:
     // Each dispatch uses the registration order at its start. Removals take
     // effect immediately, and new registrations begin on the next dispatch.
     vise_status_t dispatch(double dt_seconds) noexcept;
+    // Runs a script-thread lifecycle callback (such as ViceHook plugin reload
+    // unload handlers) with native dispatch open on the active script thread.
+    template <typename Fn>
+    void run_in_script_tick(Fn&& fn)
+    {
+        const bool previous = in_script_tick_;
+        in_script_tick_ = true;
+        struct ResetGuard {
+            bool& flag;
+            bool previous;
+            ~ResetGuard() noexcept { flag = previous; }
+        } guard{in_script_tick_, previous};
+        fn();
+    }
     // Copy of the fixed-table tick budget. record/end_frame run inside dispatch
     // and do not allocate; this copy is the only snapshot the host should log.
     vise::PerfBudgetTracker::Snapshot perf_budget() const;
@@ -523,7 +537,8 @@ private:
         std::size_t first = 0;
         uint32_t previous = 0, pending = 0, repeat = 0;
         int wheel = 0;
-        uint64_t repeat_at = 0, opened_at = 0, closing_at = 0, settings_opened_at = 0;
+        uint64_t repeat_at = 0, opened_at = 0, closing_at = 0, settings_opened_at = 0,
+                 settings_tab_at = 0;
         float x = -1, y = -1;
         bool started = false, closing = false, gamepad = false, from_child = false;
         bool settings_selected = false, settings_open = false, settings_loaded = false;

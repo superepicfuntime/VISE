@@ -23,6 +23,34 @@ stock VISE for ViseTweaks unless an optional fork-only feature is required.
 - **GameInput fallback skips `native_input.dll` (`game_input_fallback`, #407):** `auto` (the default) does not call `GameInputCreate` or `GetCurrentReading` while JF Native Keyboard and Mouse is loaded, in both `vise_core.dll` and `vise-luau.asi`. `on` forces the fallback and `off` disables it. An invalid `vise.ini` value stays `auto`.
 - **D3D11 menu overlay stays above the game on Wine (#395):** the HWND fallback is owned by the live game window and reasserts topmost on show, focus, owner, and stale z-order. Native Windows still drops topmost when the game is not the foreground app.
 - **Menu profile keeps Criminal Profile Lock across a restart:** the lock, key, value, condition, and character are stored in `vise-menu-settings.json`. Settings next to a symlink install directory save, a cut-off file keeps the last complete section, and a case-different filename is picked up on load.
+### Added
+
+- **VISE Manager Desktop App & Auto-Updater (`tools/vise-manager/`, `.github/workflows/release.yml`):** standalone Windows desktop companion app (`VISE-Manager.exe`, Vice Dusk & Midnight themes, full Xbox & PlayStation controller navigation) with automatic runner detection (Bogdy, VODKA, ReVictory, Darner/Darner Native, LarpSandwich_Native, Fidelity-Hustler, AmericasLauncher, Ignition, custom), startup GitHub auto-update checks for both VISE bundles and VISE Manager itself with SHA-256 verification, atomic backup/rollback, running-runner process guard, clean Uninstall with pre-VISE `xinput1_4.dll` restore, 1-click Launch & Update All, lossless `vise.ini` editor, `.asi`/`.luau` toggles, `vise.website` Browse Hub & SHA-256 verified 1-click installer, drag-and-drop mod installer, `vise.xml_preset.v1` preset/conflict manager, live `vise.log` viewer, and sanitized bug report export.
+- **Native-mode runner support (HUSTLER2: Darner Native, LarpSandwich_Native, Fidelity-Hustler) (`core/src/process_scanner.cpp`, `plugins/vise-textures/`, `scripts/Install-VISE.cmd`):** accepts extended-section native PE wrappers that preserve the original title RVAs and COFF timestamp (verifying `.pcdata` `HUSTLER2` metadata or live `script_tick` prologue), resolves `LARP_GAME_DIR`, `game-dir.txt`, parent game roots, and snake_case VODKA `game_dir` in `vise-textures` (#462), and detects `hustler*.exe` / `darner_native.dll` / Darner's `native\` subfolder in `Install-VISE.cmd`.
+- **Custom Ped & Modular Bone-Rig Swap SDK (`scripts/lib/body_rig.luau`, `scripts/examples/ped_rig_roblox.luau`, `scripts/stream-ped/`, `plugins/vise-vfs/src/streaming_pools.hpp`, `docs/custom-peds.md`):** adds `BodyRig` modular multi-part character swap Luau library (hybrid `PED::GET_PED_BONE_INDEX` / `ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME` / spatial bone-frame resolution on top of `BodyProp`, safe alpha hiding with cutscene/vehicle/character-switch restoration, and `BodyRig.roblox_r15` preset), pure-Python `scripts/stream-ped/` toolchain (`roblox_jason_preset.py`, `glb_split.py`, `ped_rig_pack.py`, and RAGE9 `.zdr`/`.zdd` skinned vertex/bone-palette donor-clone encoder `skinned_drawable.py` + `test-stream-ped.py`), and `zdd` pool headroom reporting in `vise-vfs`.
+
+### Changed
+
+- **Texture Budget Raised to 2 GiB (`plugins/vise-textures/`, #461, #475):** raises the total size of all `.dgtex` files from 1 GiB to 2 GiB (a single file stays at 1 GiB) and logs one summary line with the number of skipped files and the sizes when the budget is full.
+
+### Fixed
+
+- **Weapon wheel restore (`core/src/item_catalog.cpp`):** after VISE has put the wheel's tables back once, weapons added later are taken out to the tables the game has then, not to the first ones.
+- **Item table copies are freed (`core/src/native_items.cpp`):** VISE frees its old copies of the game's item UI, tint and cost tables about ten seconds after a newer copy replaces them.
+- **ViceHook reload unload handlers on the script thread (`core/src/core_dll.cpp`, `core/include/vise/offline_core.hpp`, `compat/vicehook/src/vicehook_dll.cpp`, #466):** runs ViceHook plugin reloads inside the game's script-thread tick when the script hook is active and allows `nativeInit`/`nativePush64`/`nativeCall` inside `unloadHandlerRegister` callbacks executing on the script thread (while continuing to refuse off-thread natives on fallback/shutdown).
+- **Phone home focus & custom tile launches across GC relocations (`core/src/game_ui.cpp`, `core/include/vise/game_ui_runtime.hpp`, #467):** resolves `UiHomeScreen` live from the game's UI binding registry across VM GC relocations, recognizes GC-relocated objects in `UnregisterObject`, masks high-byte collector tags (`0x00FFFFFFFFFFFFFF`) before reading VM object class headers across phone grid/home/contacts/call/messenger paths, and clarifies multipage custom-vs-total tile counts in `vise.log` (#465).
+
+## [0.9.10] - 2026-12-24
+
+[Full release notes](docs/releases/v0.9.10.md)
+
+### Fixed
+
+- Reduce DX12 overlay flicker with overlapping presents (#458, #463).
+- Find texture pools in separate VODKA game directories (#462).
+- Improve Settings tab switching and restore the cursor after controller use (#459, #460).
+- Avoid forcing Windows write-through during Luau storage updates (#457). The most recent write may be lost on power failure.
+
 ## [0.9.9] - 2026-12-24
 
 Full release notes: [`docs/releases/v0.9.9.md`](docs/releases/v0.9.9.md).

@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 
+#include "budget.hpp"
 #include "planner.hpp"
 #include "pool_io.hpp"
 #include "residency.hpp"
@@ -11,6 +12,9 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+
+#include "../../vodka_paths.hpp"
+#include "game_root.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -41,13 +45,13 @@ constexpr int kCreateQueueSlot = 10;
 constexpr int kEnqueueSlot = 3;
 constexpr std::uint64_t kZlibFlag = 1;
 constexpr std::uint64_t kMemorySourceFlag = 1ull << 22;
-constexpr std::uint64_t kMaxDgtexBytes = 1ull << 30;
 constexpr std::size_t kMaxPathChars = 1024;
 
 // ---- log queue (drained on the VISE tick thread) -----------------------------------------------
 std::mutex g_log_mx;
 std::deque<std::string> g_log_lines;
 constexpr std::size_t kMaxQueuedLogs = 4096;
+constexpr std::size_t kMaxListedOverBudget = 32;
 
 ULONGLONG g_t0 = 0;
 
@@ -720,35 +724,51 @@ void worker() {
  }
 }
 
-std::filesystem::path exe_dir() {
+std::filesystem::path exe_path() {
     wchar_t path[MAX_PATH * 4u]{};
     const DWORD len = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
     if (len == 0u || len >= std::size(path)) {
         return {};
     }
-    return std::filesystem::path(path).parent_path();
-}
-
-bool has_game_data(const std::filesystem::path& folder) {
-    if (folder.empty()) {
-        return false;
-    }
-    std::error_code ec;
-    return std::filesystem::is_directory(folder / L"data" / L"ttdb", ec);
+    return std::filesystem::path(path);
 }
 
 std::filesystem::path find_game_root(const std::filesystem::path& base_dir) {
-    const std::filesystem::path from_exe = exe_dir();
-    if (has_game_data(from_exe)) {
-        return from_exe;
+    namespace fs = std::filesystem;
+    for (const wchar_t* var : {L"VISE_GAME_DIR", L"LARP_GAME_DIR"}) {
+        const fs::path env_dir = vise::launcher::env(var);
+        if (has_game_data(env_dir)) return env_dir;
     }
+    const auto executable = exe_path();
+    const auto exe = executable.parent_path();
+    if (has_game_data(exe)) return exe;
+    // Darner Native runs native\darner.exe one level below the folder holding data\ttdb.
+    if (exe.has_parent_path() && has_game_data(exe.parent_path())) return exe.parent_path();
+    if (has_game_data(base_dir)) return base_dir;
     if (base_dir.has_parent_path()) {
-        const std::filesystem::path sibling = base_dir.parent_path() / L"game";
-        if (has_game_data(sibling)) {
-            return sibling;
-        }
+        if (has_game_data(base_dir.parent_path())) return base_dir.parent_path();
+        const auto sibling = base_dir.parent_path() / L"game";
+        if (has_game_data(sibling)) return sibling;
     }
-    return {};
+    // LarpSandwich_Native / Hustler runners write game-dir.txt beside bin\.
+    for (const fs::path& dir : {base_dir, base_dir.parent_path(), exe, exe.parent_path()}) {
+        if (dir.empty()) continue;
+        const fs::path from_txt = read_game_dir_txt(dir / L"game-dir.txt");
+        if (has_game_data(from_txt)) return from_txt;
+    }
+    // A separate VODKA installation may keep both the executable and mods
+    // under LocalAppData. Avoid using stale launcher settings for other runners.
+    const auto is_vodka = [](const fs::path& dir) {
+        return _wcsicmp(dir.filename().c_str(), L"VODKA") == 0;
+    };
+    if (is_vodka(base_dir) || is_vodka(exe) ||
+        _wcsicmp(executable.filename().c_str(), L"vodka.exe") == 0) {
+        const fs::path configured = vise::launcher::vodkaFolder();
+        if (has_game_data(configured)) return configured;
+    }
+    std::error_code ec;
+    const auto cwd = fs::current_path(ec);
+    return !ec && has_game_data(cwd) ? cwd : fs::path{};
 }
 
 bool read_small_file(const std::filesystem::path& path, std::vector<std::uint8_t>& out) {
@@ -803,17 +823,24 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
     std::vector<NamedDgtex> valid;
     valid.reserve(paths.size());
     std::uint64_t total_bytes = 0;
+    std::uint64_t over_budget_bytes = 0;
+    std::vector<std::string> over_budget;
+    std::vector<std::string> skipped;
     for (const fs::path& path : paths) {
         std::error_code sec;
         const auto sz = fs::file_size(path, sec);
-        if (sec || sz == 0 || static_cast<std::uint64_t>(sz) > kMaxDgtexBytes ||
-            total_bytes > kMaxDgtexBytes - static_cast<std::uint64_t>(sz)) {
-            log_line(narrow(path.filename().wstring()) + ": too large or the texture budget is full; skipped");
+        if (sec || sz == 0 || static_cast<std::uint64_t>(sz) > kMaxDgtexBytes) {
+            skipped.push_back(narrow(path.filename().wstring()) + ": empty, unreadable or too large; skipped");
+            continue;
+        }
+        if (!fits_dgtex_budget(total_bytes, static_cast<std::uint64_t>(sz))) {
+            over_budget_bytes += static_cast<std::uint64_t>(sz);
+            over_budget.push_back(narrow(path.filename().wstring()));
             continue;
         }
         std::vector<std::uint8_t> bytes;
         if (!read_small_file(path, bytes)) {
-            log_line(narrow(path.filename().wstring()) + ": cannot read it; skipped");
+            skipped.push_back(narrow(path.filename().wstring()) + ": cannot read it; skipped");
             continue;
         }
         total_bytes += static_cast<std::uint64_t>(sz);
@@ -821,10 +848,28 @@ void stage_dgtex(const std::vector<std::filesystem::path>& paths, StockPoolReade
         entry.file = narrow(path.filename().wstring());
         const std::string why = parse_dgtex(bytes, entry.file, entry.item);
         if (!why.empty()) {
-            log_line(entry.file + ": " + why + "; skipped");
+            skipped.push_back(entry.file + ": " + why + "; skipped");
             continue;
         }
         valid.push_back(std::move(entry));
+    }
+    // The log queue drops lines once it is full: put the budget lines before the
+    // other skipped files, and list only some names to leave room for the plan.
+    if (!over_budget.empty()) {
+        log_line(format("texture budget full: skipped %zu of %zu file(s) (%llu MiB); using %llu of %llu MiB",
+                        over_budget.size(), paths.size(), static_cast<unsigned long long>(over_budget_bytes >> 20),
+                        static_cast<unsigned long long>(total_bytes >> 20),
+                        static_cast<unsigned long long>(kMaxDgtexTotalBytes >> 20)));
+        const std::size_t listed = std::min(over_budget.size(), kMaxListedOverBudget);
+        for (std::size_t i = 0; i < listed; ++i) {
+            log_line(over_budget[i] + ": the texture budget is full; skipped");
+        }
+        if (listed < over_budget.size()) {
+            log_line(format("... and %zu more file(s) over the texture budget", over_budget.size() - listed));
+        }
+    }
+    for (std::string& line : skipped) {
+        log_line(std::move(line));
     }
 
     std::vector<PoolPlan> plans;
@@ -887,7 +932,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target) {
     g_game = target.base;
     const std::filesystem::path game_root = find_game_root(base_dir);
     if (!has_game_data(game_root)) {
-        log_line("game folder was not found beside the executable or the runner; standby (nothing hooked)");
+        log_line("game folder not found; set VISE_GAME_DIR to the folder containing data/ttdb; standby (nothing hooked)");
         return;
     }
     log_line("game folder: " + narrow(game_root.wstring()));
