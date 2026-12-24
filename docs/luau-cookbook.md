@@ -880,7 +880,7 @@ end)
 - Label overrides are shared across scripts. Clear your own labels when disabling the feature and in `vise.on_unload` for `"reload"` and `"removed"`. Native calls are unavailable at load and shutdown. Clear them once on your script's first tick too, in case an earlier run never got to unload.
 - When the game reloads its text tables, VISE points the label at your words again within about a second. A label the game no longer has is dropped (clear then returns false).
 - To show the game's own words in your mod, in the player's language, read a label with `VISE::_GET_TEXT_LABEL` (`"u32,buf,i32->i32"`: the label, an out buffer, its size). It writes the words with a NUL and returns their length in bytes; words a mod set on that label are left out, so you always get the game's. It returns 0 when the label is not loaded, is no plain text entry, or its words do not fit (at most 511 bytes, plus the NUL the buffer must also hold). Pass a writable Luau buffer and a size from 1 to `buffer.len(out)`. For example, `local out = buffer.create(512); local n = vise.native.call("VISE::_GET_TEXT_LABEL", "u32,buf,i32->i32", LABEL, out, 512); local words = n > 0 and buffer.readstring(out, 0, n) or nil`.
-- VISE keeps every set of words it is given for as long as the game runs (the game may still read one after it changes); the same words reuse one copy. By default, VISE stores up to 256 KiB of words and allows 256 active overrides across all scripts. Set returns false when a new override or new words would exceed either limit. The `[vise]` keys `text_label_max_overrides` and `text_label_store_kib` configure these limits.
+- VISE keeps every set of words it is given for as long as the game runs (the game may still read one after it changes); the same words reuse one copy. By default, VISE stores up to 256 KiB of words and allows 1024 active overrides across all scripts. Set returns false when a new override or new words would exceed either limit. The `[vise]` keys `text_label_max_overrides` and `text_label_store_kib` configure these limits.
 - Offered when the game's profile has `hooks.text_labels` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
 
 A runnable version is [`scripts/examples/text_label.luau`](../scripts/examples/text_label.luau).
@@ -1553,6 +1553,24 @@ end)
 ```
 
 Living World does exactly this: the records and the simulation cover the whole city, and only the three nemeses nearest the player are peds. When the player leaves, the ped is deleted and the record keeps its last position. That is enough for a world that feels alive without simulating a hundred actors at once.
+
+### Posing several bones in one tick
+
+`vise.anim.pose.set` writes one bone and publishes the ped again. A tick that poses many bones on one ped should call `set_many`: the ped is resolved once, every bone is written, and one snapshot is published.
+
+```luau
+vise.anim.pose.set_many(ped, {
+    [0] = { rot = { x = 0, y = 0, z = 0, w = 1 } },
+    skel_head = { pos = { x = 0, y = 0, z = 0.02 } },
+}, { weight = 1 })
+
+vise.anim.pose.set_many(ped, {
+    { bone = "skel_spine0", rot = { x = 0, y = 0, z = 0, w = 1 } },
+    { bone = 8, scale = 1.1 },
+})
+```
+
+The map uses the key as the bone. `[0]` is the skeleton root and `[1]` is bone 1. The list uses each row's `bone` field, so `{ { bone = 1, rot = ... } }` is bone 1 and not "the first array slot". Weight, `additive`, and `ttl` / `ttl_ms` are one value for the ped. The third table fills anything a row omits. A row that sets one of them sets it for the whole call. Two rows that disagree return `false, "pose_option_conflict"`. An empty table returns `false, "pose batch is empty"`. A missing bone name returns `false, "bone_not_found"` and leaves the pose as it was. The same bone twice keeps the last row.
 
 ### Creating an Object
 

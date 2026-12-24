@@ -2027,6 +2027,8 @@ function Get-InPlaceFallbackFiles {
     $found = @{}
     foreach ($raw in $candidates) {
         $rel = ($raw -replace '\\', '/').Trim()
+        # An in-place community translation is not proof of a bundled pack.
+        if ($rel -ieq 'plugins/locales/ko-KR.json') { continue }
         if ($found.ContainsKey($rel) -or -not (Test-ManagedPayload -Rel $rel)) { continue }
         $liveRel = Resolve-DisabledRel -Dir $Dir -Rel $rel
         $full = Join-Path $Dir ($liveRel -replace '/', '\')
@@ -2094,6 +2096,12 @@ function Copy-DirectoryRecursiveTracked {
             # Nothing is copied, so keep the earlier record: a differing file then counts as edited.
             $NewHashes[$trackKey] = $oldHash
         } else {
+            # Korean was previously a community override. Only replace our own unedited copy.
+            if ($trackKey -ieq 'plugins/locales/ko-KR.json' -and [System.IO.File]::Exists($destFile) -and
+                (-not $oldHash -or (Get-FileSha256Lower -LiteralPath $destFile) -cne $oldHash)) {
+                Write-Info "Preserved existing $destRel"
+                continue
+            }
             $plugin = $trackKey -like 'plugins/*.asi'
             if (($plugin -or $trackKey -like 'scripts/*') -and [System.IO.File]::Exists($destFile)) {
                 $current = Get-FileSha256Lower -LiteralPath $destFile
@@ -3077,6 +3085,9 @@ function Get-KeroseneZipEntryTargetRel {
     # Never extract Kerosene's own hook/proxy/runtime DLLs; VISE provides xinput1_4.dll and ViceHook.dll.
     if ($leaf -in @('ViceHook.dll', 'xinput1_4.dll', 'SDL3.dll')) { return '' }
 
+    if ($norm -imatch '^(?:[^/]+/)?licenses/Kerosene-LICENSE\.txt$') {
+        return 'plugins/Kerosene/licenses/Kerosene-LICENSE.txt'
+    }
     if ($norm -imatch '^(?:[^/]+/)?mods/Kerosene\.asi$' -or $norm -ieq 'Kerosene.asi') {
         return 'plugins/Kerosene.asi'
     }
@@ -3084,7 +3095,7 @@ function Get-KeroseneZipEntryTargetRel {
         $sub = $Matches[1]
         if ([string]::IsNullOrWhiteSpace($sub) -or
             $sub -match '(^|/)(\.data|updater)(/|$)' -or
-            $sub -imatch '^update\.(bat|sh)$') {
+            $sub -imatch '(^|/)update\.(bat|sh)$') {
             return ''
         }
         return "plugins/Kerosene/$sub"
@@ -3716,7 +3727,7 @@ function Invoke-InstallCore {
 
         $committed = $true
         foreach ($location in $retiredViceHooks) {
-            Write-Ok "Replaced standalone $location. VISE installed its ViceHook 0.9.1 / Kerosene-compatible bridge. Uninstall restores the backup."
+            Write-Ok "Replaced standalone $location. VISE installed its ViceHook 0.30.0 / Kerosene-compatible bridge. Uninstall restores the backup."
         }
 
         # 7. Summary banner.
@@ -3894,7 +3905,8 @@ function Invoke-UninstallCore {
         $full = Join-Path $TargetDir ($liveRel -replace '/', '\')
         if (-not [System.IO.File]::Exists($full) -or $existingTargets.Contains($liveRel)) { continue }
         $recorded = $record.Hashes[$normRel]
-        if (($normRel -ieq 'vise.ini' -or $normRel -ieq 'ViceHook.ini' -or $normRel -like 'mods/*') -and
+        if (($normRel -ieq 'vise.ini' -or $normRel -ieq 'ViceHook.ini' -or
+             $normRel -ieq 'plugins/locales/ko-KR.json' -or $normRel -like 'mods/*') -and
             (-not $recorded -or (Get-FileSha256Lower -LiteralPath $full) -cne $recorded)) {
             $keptEdited.Add($liveRel)
             continue

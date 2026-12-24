@@ -37,10 +37,9 @@ before the parser, and the attached widget tree is walked to map our copies.
   Upstream also supports stock Quit at index 6; no fork icon extension is required.
   The texture set is `0xF12C8D5E71C5119B`; normal/focus hashes are at `+0x190` on the
   `0x619DBA0` image widget. Quit and Game were confirmed in-game with ViseTweaks.
-- **Focus.** Upstream focus tracking clears cloned highlights on focus loss and close, and
-  gates Accept on visible pause state and the captured router. Explicitly ordered native rows
-  may dispatch Accept from a known focused widget when router capture is unavailable; a known
-  foreign router still follows the original path.
+- **Focus.** Stock VISE 0.9.8+ preserves the last attached widget across a hidden submenu
+  and verifies its label before reattaching focus. Prefer this stock behavior. The fork's
+  explicit ordering is optional and must not replace stock routing or top-level placement.
 - **Attach walk.** Only a panel is allowed to expose children at `+0x16C`/`+0x170`; a text/leaf
   widget has arbitrary data there. The walk calls the title's own `pause.is_panel` (`0x593240`,
   entry bytes `56 57 48 83 EC 28 48 8D 7C 24 24 48 89 CE 48 89 F9`) and returns for every node it
@@ -86,7 +85,11 @@ attach, in registration order for equal priorities. Explicitly ordered entries s
 reusing a removed entry's slot appends the new row after surviving entries with the same priority.
 Clones receive distinct source `Name` strings in owned storage so the
 title does not share Settings focus/bindings between them; widget lookup uses the row ID.
-All of this remains internal: the public ABI is still 1.10 with the existing icon tail.
+Stock ABI 1.10 uses `VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL` (bit 0) to place a dedicated native row.
+The optional fork ordering capability also uses bit 0 in its extended descriptor: 56-byte
+legacy order-only or at least 68-byte modern ordered descriptors are distinguishable from
+the 48/64-byte stock top-level descriptors. ViseTweaks requests stock top-level placement
+first and only sends an extended descriptor when the optional ordering capability exists.
 
 Accept on an attached, focused native row follows upstream pass-through for a zero callback return;
 an unavailable callback is still consumed.
@@ -103,11 +106,10 @@ delivered focus returns. While it moves focus its second binding list is empty
 (`(2,0,1)` at FocusGained, `(2,2,1)` before and after); a nested dispatch of the
 same router leaves the stamp to the outer dispatch.
 Returning from a custom page restores the index but requires fresh focus to arm Accept.
-The stock Save screen can rebind the same router or replace it. Focus on a known
-custom row preserves the saved top-level router stamp while submenu counts are live;
-a replacement router is accepted only when its shape matches that stamp and the
-previous router no longer does. Foreign routers are not adopted merely because a
-custom row received focus.
+The stock Save screen can rebind the same router or replace it. Stock VISE 0.9.8+
+restores a surviving row only when its last attached widget and label still match;
+router capture and selection follow upstream. The fork does not need a separate
+pause-routing override.
 Closing Pause clears focus, router ownership and cached
 widget pointers, including on the game-thread tick.
 The visibility check reads the HUD screen manager through the pointer at
@@ -131,13 +133,18 @@ its ABI 1.11 ordering extension; focus and selection follow upstream.
 
 - Before every upstream sync, check the stock SDK, GameUI, and release notes for equivalents
   of fork features. Prefer stock behavior and APIs; remove fork code once upstream covers it.
-- Keep this fork only for ordering and the optional guarded pause-save bridge while upstream
-  has no equivalent. Icons (including Quit), focus routing, and selection pass-through are stock.
+- Keep stock VISE as the default. ViseTweaks owns pause-row registration, save workflow
+  and verification, controller-B fallback, and the external HUD-unavailable prompt. Keep
+  only optional fork features that cannot be safely moved there: explicit cross-mod row
+  ordering and the direct guarded save bridge (when stock VISE has no equivalent).
+- Icons, top-level placement, focus reentry, and selection pass-through are stock in
+  VISE 0.9.8+. Do not duplicate these in ViseTweaks or this fork.
 - Outside pause UI, the Steam-overlay and inaccessible kernel-thread safeguards remain until
   upstream adds equivalent behavior; they are not pause-menu extensions.
 - Rebuild ViseTweaks against both stock VISE and this fork; verify stock icons, registration
-  order without the ordering capability, and the controller-B save fallback. When an upstream
-  equivalent lands, update dependent mods and this note in the same sync.
+  order without the ordering capability, stock top-level placement, and the controller-B
+  save fallback. When an upstream equivalent lands, update dependent mods and this note
+  in the same sync. Do not require the fork for ViseTweaks' normal workflow.
 
 ### Guarded pause-menu save bridge
 

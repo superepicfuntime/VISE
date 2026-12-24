@@ -1,3 +1,4 @@
+#include "attach_retry.hpp"
 #include "phase2_probe.hpp"
 #include "provider_session.hpp"
 #include "readable_regions.hpp"
@@ -7,6 +8,7 @@
 #include "vfs_config.hpp"
 #include "vfs_device_wrapper.hpp"
 #include "vfs_index.hpp"
+#include "xml_patch_store.hpp"
 
 #include <algorithm>
 #include <array>
@@ -167,6 +169,38 @@ max_files = 1024
     check(!cfg.log_first_hits, "cfg.log_first_hits == false");
     check(!cfg.allow_rpf_overrides, "cfg.allow_rpf_overrides == false");
     check(cfg.max_files == 1024u, "cfg.max_files == 1024");
+    check(cfg.enable_xml_patches, "xml patches default on when omitted");
+    check(cfg.log_patch_conflicts, "patch conflict log default on when omitted");
+    check(!defaults.log_meta_paths, "default cfg.log_meta_paths == false");
+    check(!cfg.log_meta_paths, "log_meta_paths stays off when omitted");
+
+    const auto toggled = vise_vfs::parse_config_text(
+        "[vfs]\nenable_xml_patches = off\nlog_patch_conflicts = 0\nlog_meta_paths = true\n");
+    check(!toggled.enable_xml_patches, "enable_xml_patches parses off");
+    check(!toggled.log_patch_conflicts, "log_patch_conflicts parses 0");
+    check(toggled.log_meta_paths, "log_meta_paths parses true");
+
+    const auto meta_off = vise_vfs::parse_config_text("[other]\nlog_meta_paths = true\n[vfs]\nlog_meta_paths = false\n");
+    check(!meta_off.log_meta_paths, "log_meta_paths parses false and ignores other sections");
+}
+
+void test_meta_trace_path_filter() {
+    check(vise_vfs::is_meta_trace_path("common:/data/handling.meta"), "keep .meta");
+    check(vise_vfs::is_meta_trace_path("COMMON:\\DATA\\Levels\\dlclist.xml"), "keep .xml");
+    check(vise_vfs::is_meta_trace_path("platform:/data/events.ymt"), "keep .ymt");
+    check(vise_vfs::is_meta_trace_path("update:/content/clip.zmt"), "keep .zmt");
+    check(vise_vfs::is_meta_trace_path("common:/x64/vehicles.pso"), "keep .pso");
+    check(vise_vfs::is_meta_trace_path("common:/data/gameconfig.dat"), "keep .dat");
+    check(vise_vfs::is_meta_trace_path("common:/tune/handling.json"), "keep .json under tune");
+    check(vise_vfs::is_meta_trace_path("common:/shaders/postfx.rbf"), "keep .rbf");
+    check(vise_vfs::is_meta_trace_path("common:/pack/table.bin"), "keep .bin");
+    check(vise_vfs::is_meta_trace_path("common:/x64/data/textures/veh.ytd"), "keep texture under /data/");
+    check(vise_vfs::is_meta_trace_path("update:\\TUNE\\car\\audio.awc"), "keep audio under /tune/");
+    check(!vise_vfs::is_meta_trace_path("common:/textures/veh_mesh.ytd"), "skip loose texture");
+    check(!vise_vfs::is_meta_trace_path("common:/audio/sfx/engine.awc"), "skip loose audio");
+    check(!vise_vfs::is_meta_trace_path("common:/textures/veh.dds"), "skip dds");
+    check(!vise_vfs::is_meta_trace_path("common:/database/not_a_segment.ytd"), "skip database prefix");
+    check(!vise_vfs::is_meta_trace_path(""), "skip empty");
 }
 
 void test_directory_scan_and_hot_rescan() {
@@ -3523,6 +3557,30 @@ std::size_t clamped_module_slots(std::size_t buf_slots, std::uint32_t need_bytes
     return std::min(buf_slots, static_cast<std::size_t>(need_bytes / slot_bytes));
 }
 
+void test_attach_retry() {
+    vise_vfs::AttachRetry retry;
+    constexpr uint64_t expected[] = {30, 90, 210, 450, 930, 1890, 3810};
+    unsigned attempts = 0;
+    unsigned give_ups = 0;
+    for (uint64_t tick = 0; tick <= 100000; ++tick) {
+        if (!retry.due(tick)) continue;
+        check(attempts < std::size(expected) && tick == expected[attempts],
+              "attach retry uses exponential tick intervals");
+        ++attempts;
+        if (retry.failed(tick)) {
+            ++give_ups;
+            check(tick == 3810, "last retry exhausts the budget");
+        }
+    }
+    check(attempts == std::size(expected) && give_ups == 1, "attach retry stops and reports once");
+    check(!retry.due(UINT64_MAX), "exhausted retry never becomes due again");
+
+    vise_vfs::AttachRetry delayed;
+    check(delayed.due(500), "a delayed hook has an independent budget");
+    check(!delayed.failed(500) && !delayed.due(559) && delayed.due(560),
+          "backoff starts from the actual attempt, without catch-up bursts");
+}
+
 void test_scarlett_loader_module_preference() {
     constexpr uintptr_t kDeadCopy = 0x20EDF500000ull;
     constexpr uintptr_t kLiveModule = 0x7FFC00000000ull;
@@ -3568,6 +3626,430 @@ void test_scarlett_loader_module_preference() {
           "a list that grew past the buffer clamps to the buffer");
 }
 
+void test_xml_patch_store_and_layer1_skips() {
+    check(!vise_vfs::layer1_filename_is_patch("patchday.meta"), "patchday.meta is not a patch file");
+    check(!vise_vfs::layer1_filename_is_patch("my_patches_list.xml"), "patches list xml is not a patch file");
+    check(vise_vfs::layer1_filename_is_patch("grip.vpatch.json"), "vpatch suffix detected");
+    check(vise_vfs::layer1_filename_is_patch("GRIP.VPATCH.JSON"), "vpatch suffix is case-insensitive");
+    check(vise_vfs::layer1_skip_directory("patches", 0), "top-level patches skipped");
+    check(vise_vfs::layer1_skip_directory("patches", 2), "nested patches skipped");
+    check(vise_vfs::layer1_skip_directory(".vise_cache", 0), "top-level cache skipped");
+    check(!vise_vfs::layer1_skip_directory(".vise_cache", 2), "nested cache name is not a blanket skip");
+    check(!vise_vfs::layer1_skip_directory("common", 0), "common mount kept");
+    check(vise_vfs::XmlPatchStore::utf8_path_fits(std::string(250u, 'a')), "250-byte path fits");
+    check(!vise_vfs::XmlPatchStore::utf8_path_fits(std::string(251u, 'a')), "251-byte path rejected");
+    check(!vise_vfs::XmlPatchStore::base_is_text(std::string("PSIN\x01\x02", 6u)), "PSIN is binary");
+    check(!vise_vfs::XmlPatchStore::base_is_text(std::string("RBF0rest", 8u)), "RBF0 is binary");
+    check(!vise_vfs::XmlPatchStore::base_is_text(std::string("RSC8rest", 8u)), "RSC8 is binary");
+    check(std::string(vise_vfs::XmlPatchStore::base_binary_name(std::string("\0xml", 4u))) == "NUL",
+          "NUL in the first 64 bytes is binary");
+    check(vise_vfs::XmlPatchStore::base_is_text("  \n<Root/>"), "whitespace then markup is text");
+
+    const auto tmp = std::filesystem::temp_directory_path() / "vise_vfs_xml_patch_store_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "common" / "data", ec);
+    std::filesystem::create_directories(tmp / "patches" / "zeta", ec);
+    std::filesystem::create_directories(tmp / "mymod" / "patches", ec);
+    std::filesystem::create_directories(tmp / "mymod" / "data", ec);
+    std::filesystem::create_directories(tmp / ".vise_cache", ec);
+
+    const char* loose_xml = "<Root><Name>loose</Name></Root>";
+    const char* stock_xml = "<Root><Name>stock</Name></Root>";
+    const char* early = R"({
+        "schema":"vise.xml_patch.v1","mod":"alpha","priority":1,
+        "target":"common:/data/handling.meta",
+        "ops":[{"op":"set_text","path":"Root/Name","value":"early"}]
+    })";
+    const char* later = R"({
+        "schema":"vise.xml_patch.v1","mod":"zebra","priority":9,
+        "target":"COMMON:\\data\\handling.meta",
+        "ops":[{"op":"set_text","path":"Root/Name","value":"later"}]
+    })";
+    const char* stock_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"stockmod","priority":1,
+        "target":"common:/data/vehicles.meta",
+        "ops":[{"op":"set_text","path":"Root/Name","value":"from-stock"}]
+    })";
+    const char* broken = R"({"schema":"nope"})";
+    const char* disabled = R"({
+        "schema":"vise.xml_patch.v1","mod":"off","priority":0,"enabled":false,
+        "target":"common:/data/handling.meta","ops":[]
+    })";
+
+    {
+        std::ofstream(tmp / "common" / "data" / "handling.meta") << loose_xml;
+        std::ofstream(tmp / "common" / "data" / "patchday.meta") << "<PatchDay/>";
+        std::ofstream(tmp / "common" / "data" / "my_patches_list.xml") << "<List/>";
+        std::ofstream(tmp / "common" / "data" / "skip.vpatch.json") << early;
+        std::ofstream(tmp / "mymod" / "data" / "keep.meta") << "<Keep/>";
+        std::ofstream(tmp / "mymod" / "patches" / "early.vpatch.json") << early;
+        std::ofstream(tmp / "patches" / "zeta" / "later.vpatch.json") << later;
+        std::ofstream(tmp / "patches" / "zeta" / "vehicles.vpatch.json") << stock_patch;
+        std::ofstream(tmp / "patches" / "zeta" / "broken.vpatch.json") << broken;
+        std::ofstream(tmp / "patches" / "zeta" / "off.vpatch.json") << disabled;
+        std::ofstream(tmp / ".vise_cache" / "stale.meta") << "<Stale/>";
+        std::ofstream big(tmp / "patches" / "zeta" / "huge.vpatch.json", std::ios::binary);
+        big << std::string(vise_vfs::kMaxPatchFileBytes + 1u, 'x');
+    }
+
+    vise_vfs::VfsIndex index;
+    const auto scanned = index.scan(tmp, 1024u, true);
+    check(index.has_override("common:/data/handling.meta"), "loose handling stays indexed");
+    check(index.has_override("common:/data/patchday.meta"), "patchday.meta is not skipped");
+    check(index.has_override("common:/data/my_patches_list.xml"), "my_patches_list.xml is not skipped");
+    check(index.has_override("mymod:/data/keep.meta"), "mod data file stays indexed");
+    check(!index.has_override("patches:/zeta/later.vpatch.json"), "top-level patches/ is not a mount");
+    check(!index.has_override("mymod:/patches/early.vpatch.json"), "nested patches/ is not a mount");
+    check(!index.has_override("common:/data/skip.vpatch.json"), "loose .vpatch.json is not an override");
+    check(!index.has_override(".vise_cache:/stale.meta"), "cache directory is not a mount");
+    check(scanned.file_count == 4u, "layer1 keeps the four real loose files");
+
+    std::string loose_before;
+    check(index.loose_override_path("common:/data/handling.meta", loose_before), "loose base captured");
+    check(loose_before.find("handling.meta") != std::string::npos, "loose base names handling.meta");
+
+    vise_vfs::XmlPatchStore store;
+    std::vector<std::string> logs;
+    store.set_log([](void* user, bool, const char* line) {
+        static_cast<std::vector<std::string>*>(user)->emplace_back(line);
+    }, &logs);
+    store.set_log_conflicts(true);
+    check(!store.has_patches(), "empty store has no patches");
+    const auto stats = store.scan(tmp);
+    check(store.has_patches(), "scan publishes the atomic flag");
+    check(stats.files_ok == 3u, "three valid patch files");
+    check(stats.targets == 2u, "patches grouped onto two targets");
+    check(stats.errors >= 2u, "broken and oversized files are errors");
+    check(stats.skipped >= 1u, "disabled file is skipped");
+    check(store.has_pending_target("common:/data/handling.meta"), "handling waits for materialization");
+    check(store.action_for("common:/data/patchday.meta") == vise_vfs::PatchTargetAction::None,
+          "unpatched file is not pending");
+
+    const auto loose_pub = store.publish_merged(tmp, index, "common:/data/handling.meta", loose_xml, "loose");
+    check(loose_pub.status == vise_vfs::PatchPublishStatus::Published, "loose-base merge published");
+    check(loose_pub.cache_utf8.find(".vise_cache") != std::string::npos, "cache lives under .vise_cache");
+    check(loose_pub.cache_utf8.size() >= 21u, "cache path includes the hash leaf");
+    const auto leaf = std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(loose_pub.cache_utf8.data()), loose_pub.cache_utf8.size())).filename().u8string();
+    const std::string leaf_utf8(reinterpret_cast<const char*>(leaf.data()), leaf.size());
+    check(leaf_utf8.size() == 21u && leaf_utf8.substr(16u) == ".meta", "cache leaf is 16 hex plus .meta");
+    for (std::size_t i = 0u; i < 16u; ++i) {
+        const char ch = leaf_utf8[i];
+        check((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'), "cache hash nibble");
+    }
+    check(!std::filesystem::exists(std::filesystem::path(std::u8string_view(
+              reinterpret_cast<const char8_t*>(loose_pub.cache_utf8.data()), loose_pub.cache_utf8.size()))
+              .concat(".tmp")),
+          "temp cache file is not left behind");
+    std::ifstream merged(std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(loose_pub.cache_utf8.data()), loose_pub.cache_utf8.size())));
+    std::string merged_text((std::istreambuf_iterator<char>(merged)), std::istreambuf_iterator<char>());
+    check(merged_text.find(">later<") != std::string::npos, "higher priority patch wins on loose base");
+    check(merged_text.find(">early<") == std::string::npos, "earlier text was replaced");
+    check(loose_pub.report.conflicts.size() == 1u, "overlapping set_text is a conflict");
+    check(loose_pub.diagnostic.find("conflicts=1") != std::string::npos, "conflict summary is formatted");
+    check(loose_pub.diagnostic.find("base=loose") != std::string::npos, "loose base is logged");
+
+    std::string resolved;
+    check(index.resolve("common:/data/handling.meta", resolved) && resolved.find(".vise_cache") != std::string::npos,
+          "live override points at the cache");
+    std::string loose_after;
+    check(index.loose_override_path("common:/data/handling.meta", loose_after) && loose_after == loose_before,
+          "cache publish preserves the loose base path");
+    check(!store.has_pending_target("common:/data/handling.meta"), "published target is no longer pending");
+
+    const auto stock_pub = store.publish_merged(tmp, index, "common:/data/vehicles.meta", stock_xml, "stock");
+    check(stock_pub.status == vise_vfs::PatchPublishStatus::Published, "stock-base merge published");
+    check(stock_pub.diagnostic.find("base=stock") != std::string::npos, "stock base is logged");
+    check(index.has_override("common:/data/vehicles.meta"), "stock target published into the index");
+    std::string no_loose;
+    check(!index.loose_override_path("common:/data/vehicles.meta", no_loose), "stock target has no loose base");
+    std::ifstream stock_merged(std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(stock_pub.cache_utf8.data()), stock_pub.cache_utf8.size())));
+    std::string stock_text((std::istreambuf_iterator<char>(stock_merged)), std::istreambuf_iterator<char>());
+    check(stock_text.find(">from-stock<") != std::string::npos, "stock bytes were patched");
+
+    const char* magics[] = {"PSIN----", "RBF0----", "RSC8----"};
+    for (const char* magic : magics) {
+        const auto skipped = store.publish_merged(tmp, index, "common:/data/vehicles.meta", magic, "stock");
+        check(skipped.status == vise_vfs::PatchPublishStatus::BinarySkip ||
+                  skipped.status == vise_vfs::PatchPublishStatus::NoPatches ||
+                  store.action_for("common:/data/vehicles.meta") == vise_vfs::PatchTargetAction::ForceStock,
+              "repeat publish is not required");
+    }
+    (void)store.scan(tmp);
+    for (const char* magic : magics) {
+        logs.clear();
+        const auto skipped = store.publish_merged(tmp, index, "common:/data/handling.meta", magic, "loose");
+        check(skipped.status == vise_vfs::PatchPublishStatus::BinarySkip, "binary magic skips text patch");
+        check(skipped.diagnostic.find("target is binary PSO/RBF/RSC8") != std::string::npos,
+              "binary diagnostic names the skip");
+        check(skipped.diagnostic.find(vise_vfs::XmlPatchStore::base_binary_name(magic)) != std::string::npos,
+              "binary diagnostic names the magic");
+        check(store.action_for("common:/data/handling.meta") == vise_vfs::PatchTargetAction::ForceStock,
+              "binary target is not retried");
+        check(!logs.empty(), "binary skip is logged");
+        (void)store.scan(tmp);
+    }
+    std::string nul_bytes(16u, 'A');
+    nul_bytes[3] = '\0';
+    const auto nul_skip = store.publish_merged(tmp, index, "common:/data/handling.meta", nul_bytes, "loose");
+    check(nul_skip.status == vise_vfs::PatchPublishStatus::BinarySkip, "embedded NUL skips the patch");
+
+    std::filesystem::path long_root = std::filesystem::path("D:/Temp");
+    long_root /= std::string(240u, 'x');
+    (void)store.scan(tmp);
+    const auto too_long = store.publish_merged(long_root, index, "common:/data/handling.meta", loose_xml, "loose");
+    check(too_long.status == vise_vfs::PatchPublishStatus::Failed, "overlong cache path is not published");
+    check(too_long.diagnostic.find("250 bytes") != std::string::npos, "overlong path uses the RAGE limit warning");
+    check(!std::filesystem::exists(long_root), "overlong cache path is not created");
+
+    const auto rescan = index.scan(tmp, 1024u, true);
+    check(rescan.file_count == 4u, "rescan still ignores cache, patches, and vpatch files");
+    std::string after_rescan;
+    check(index.resolve("common:/data/handling.meta", after_rescan) &&
+              after_rescan.find(".vise_cache") == std::string::npos,
+          "rescan restores the loose file as the live override");
+    check(index.loose_override_path("common:/data/handling.meta", after_rescan), "loose base survives rescan");
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
+void test_psin_publish_merged() {
+    class Blob {
+    public:
+        void u8(unsigned value) { buf.push_back(static_cast<unsigned char>(value)); }
+        void u16(unsigned value) {
+            buf.push_back(static_cast<unsigned char>(value & 0xFFu));
+            buf.push_back(static_cast<unsigned char>((value >> 8) & 0xFFu));
+        }
+        void u32(std::uint32_t value) {
+            for (int shift = 0; shift < 32; shift += 8) {
+                buf.push_back(static_cast<unsigned char>((value >> shift) & 0xFFu));
+            }
+        }
+        void u64(std::uint64_t value) {
+            for (int shift = 0; shift < 64; shift += 8) {
+                buf.push_back(static_cast<unsigned char>((value >> shift) & 0xFFu));
+            }
+        }
+        void f32(float value) {
+            std::uint32_t bits = 0u;
+            std::memcpy(&bits, &value, sizeof(bits));
+            u32(bits);
+        }
+        void be32(std::uint32_t value) {
+            buf.push_back(static_cast<unsigned char>((value >> 24) & 0xFFu));
+            buf.push_back(static_cast<unsigned char>((value >> 16) & 0xFFu));
+            buf.push_back(static_cast<unsigned char>((value >> 8) & 0xFFu));
+            buf.push_back(static_cast<unsigned char>(value & 0xFFu));
+        }
+        void pad(std::size_t count) { buf.insert(buf.end(), count, static_cast<unsigned char>(0)); }
+        std::size_t begin_chunk(char a, char b, char c, char d) {
+            buf.push_back(static_cast<unsigned char>(a));
+            buf.push_back(static_cast<unsigned char>(b));
+            buf.push_back(static_cast<unsigned char>(c));
+            buf.push_back(static_cast<unsigned char>(d));
+            const std::size_t at = buf.size();
+            be32(0u);
+            return at;
+        }
+        void end_chunk(std::size_t size_at) {
+            const auto length = static_cast<std::uint32_t>(buf.size() - (size_at - 4u));
+            buf[size_at + 0u] = static_cast<unsigned char>((length >> 24) & 0xFFu);
+            buf[size_at + 1u] = static_cast<unsigned char>((length >> 16) & 0xFFu);
+            buf[size_at + 2u] = static_cast<unsigned char>((length >> 8) & 0xFFu);
+            buf[size_at + 3u] = static_cast<unsigned char>(length & 0xFFu);
+        }
+        void seal() {
+            const std::size_t size_at = begin_chunk('C', 'H', 'K', 'S');
+            be32(0u);
+            be32(0u);
+            be32(0x7A707070u);
+            const auto total = static_cast<std::uint32_t>(buf.size());
+            const std::size_t length_at = size_at + 4u;
+            buf[length_at + 0u] = static_cast<unsigned char>((total >> 24) & 0xFFu);
+            buf[length_at + 1u] = static_cast<unsigned char>((total >> 16) & 0xFFu);
+            buf[length_at + 2u] = static_cast<unsigned char>((total >> 8) & 0xFFu);
+            buf[length_at + 3u] = static_cast<unsigned char>(total & 0xFFu);
+            end_chunk(size_at);
+            const std::string_view view(reinterpret_cast<const char*>(buf.data()), buf.size());
+            const std::uint32_t sum = vise_vfs::psin::jenkins_checksum(view, size_at - 4u);
+            const std::size_t sum_at = size_at + 8u;
+            buf[sum_at + 0u] = static_cast<unsigned char>((sum >> 24) & 0xFFu);
+            buf[sum_at + 1u] = static_cast<unsigned char>((sum >> 16) & 0xFFu);
+            buf[sum_at + 2u] = static_cast<unsigned char>((sum >> 8) & 0xFFu);
+            buf[sum_at + 3u] = static_cast<unsigned char>(sum & 0xFFu);
+        }
+        std::string str() const {
+            return std::string(reinterpret_cast<const char*>(buf.data()), buf.size());
+        }
+        std::vector<unsigned char> buf;
+    };
+
+    constexpr std::uint32_t kRoot = 0xA0000001u;
+    constexpr std::uint32_t kScale = 0xA0000010u;
+    constexpr std::uint32_t kFlags = 0xA0000012u;
+
+    Blob blob;
+    const std::size_t psin = blob.begin_chunk('P', 'S', 'I', 'N');
+    blob.u32(kRoot);
+    blob.u32(16u);
+    blob.u64(0xAAAAAAAAAAAAAAAAull);
+    blob.f32(2.5f);
+    blob.pad(4u);
+    blob.u64(1u);
+    blob.end_chunk(psin);
+
+    const std::size_t lsch = blob.begin_chunk('L', 'S', 'C', 'H');
+    blob.u32(kRoot);
+    blob.u32(0u);
+    blob.u8(0u);
+    blob.u8(0u);
+    blob.u16(0u);
+    blob.pad(4u);
+    blob.u64(0xAAAAAAAAAAAAAAAAull);
+    blob.u32(16u);
+    blob.u16(0u);
+    blob.u16(2u);
+    auto member = [&](std::uint32_t name, std::uint32_t offset, unsigned type) {
+        blob.u32(name);
+        blob.u32(offset);
+        blob.u8(type);
+        blob.u8(0u);
+        blob.u16(0u);
+        blob.u32(0u);
+    };
+    member(kScale, 0u, 0x21u);
+    member(kFlags, 8u, 0x65u);
+    blob.end_chunk(lsch);
+
+    const std::size_t lenm = blob.begin_chunk('L', 'E', 'N', 'M');
+    blob.end_chunk(lenm);
+    const std::size_t lsns = blob.begin_chunk('L', 'S', 'N', 'S');
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.u32(0u);
+    blob.end_chunk(lsns);
+    const std::size_t lgid = blob.begin_chunk('L', 'G', 'I', 'D');
+    blob.end_chunk(lgid);
+    const std::size_t lrsc = blob.begin_chunk('L', 'R', 'S', 'C');
+    blob.pad(0x38u);
+    blob.u16(1u);
+    blob.u16(0u);
+    blob.u16(1u);
+    blob.pad(0x50u - 0x3Eu);
+    blob.end_chunk(lrsc);
+    blob.seal();
+    const std::string psin_bytes = blob.str();
+
+    const auto tmp = std::filesystem::temp_directory_path() / "vise_vfs_psin_publish_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "patches", ec);
+
+    const char* scale_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"scale-mod","priority":1,
+        "target":"common:/data/tuning.ymt",
+        "ops":[{"op":"scale_attr","path":"Psin/_0xA0000001/_0xA0000010","attr":"value","factor":2}]
+    })";
+    const char* bit_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"bit-mod","priority":2,
+        "target":"common:/data/tuning.ymt",
+        "ops":[{"op":"bitset_set","path":"Psin/_0xA0000001/_0xA0000012","mask":"0x10"}]
+    })";
+    {
+        std::ofstream(tmp / "patches" / "a_scale.vpatch.json") << scale_patch;
+        std::ofstream(tmp / "patches" / "b_bits.vpatch.json") << bit_patch;
+    }
+
+    vise_vfs::VfsIndex index;
+    vise_vfs::XmlPatchStore store;
+    const auto stats = store.scan(tmp);
+    check(stats.files_ok == 2u, "psin publish sees both layered patches");
+    check(stats.targets == 1u, "psin patches share one target");
+    const auto published = store.publish_merged(tmp, index, "common:/data/tuning.ymt", psin_bytes, "stock");
+    check(published.status == vise_vfs::PatchPublishStatus::Published, "valid PSIN publishes patched XML");
+    check(published.diagnostic.find("base=stock+psin") != std::string::npos, "psin base label is logged");
+    check(published.cache_utf8.find(".vise_cache") != std::string::npos, "psin cache is under .vise_cache");
+    check(index.has_override("common:/data/tuning.ymt"), "psin cache is published into the index");
+
+    const auto cache_path = std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(published.cache_utf8.data()), published.cache_utf8.size()));
+    check(cache_path.extension() == ".meta", "psin cache leaf is .meta");
+    std::ifstream merged(cache_path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(merged)), std::istreambuf_iterator<char>());
+    check(text.find("<?xml") == 0u, "cached psin meta is plain XML");
+    check(text.find("value=\"5\"") != std::string::npos, "scale_attr doubled the float field");
+    check(text.find(">00000011<") != std::string::npos, "bitset_set updated the RAGE hex field");
+    check(text.find("value=\"2.5\"") == std::string::npos, "original float did not survive the patch");
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
+void test_xml_patch_store_skips_disabled_presets() {
+    const auto tmp = std::filesystem::temp_directory_path() / "vise_vfs_preset_scan_gate";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "patches" / "on-preset", ec);
+    std::filesystem::create_directories(tmp / "patches" / "off-preset", ec);
+    std::filesystem::create_directories(tmp / "patches" / "loose", ec);
+
+    const char* on_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"on-preset","priority":1,
+        "target":"common:/data/on.meta",
+        "ops":[{"op":"set_text","path":"Root/Name","value":"on"}]
+    })";
+    const char* off_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"off-preset","priority":1,
+        "target":"common:/data/off.meta",
+        "ops":[{"op":"set_text","path":"Root/Name","value":"off"}]
+    })";
+    const char* loose_patch = R"({
+        "schema":"vise.xml_patch.v1","mod":"loose","priority":1,
+        "target":"common:/data/loose.meta",
+        "ops":[{"op":"set_text","path":"Root/Name","value":"loose"}]
+    })";
+    {
+        std::ofstream(tmp / "patches" / "on-preset" / "preset.json") << R"({
+            "schema":"vise.xml_preset.v1",
+            "id":"on-preset",
+            "title":"On Preset",
+            "patches":["on.vpatch.json"]
+        })";
+        std::ofstream(tmp / "patches" / "on-preset" / "on.vpatch.json") << on_patch;
+        std::ofstream(tmp / "patches" / "off-preset" / "preset.json") << R"({
+            "schema":"vise.xml_preset.v1",
+            "id":"off-preset",
+            "title":"Off Preset",
+            "default_enabled":false,
+            "patches":["off.vpatch.json"]
+        })";
+        std::ofstream(tmp / "patches" / "off-preset" / "off.vpatch.json") << off_patch;
+        std::ofstream(tmp / "patches" / "loose" / "handling.vpatch.json") << loose_patch;
+    }
+
+    vise_vfs::XmlPatchStore store;
+    const auto stats = store.scan(tmp);
+    check(stats.files_ok == 2u, "enabled preset and standalone patch load");
+    check(stats.skipped >= 1u, "disabled preset patch is skipped");
+    check(store.has_pending_target("common:/data/on.meta"), "enabled preset target stays pending");
+    check(store.has_pending_target("common:/data/loose.meta"), "standalone vpatch stays pending");
+    check(!store.has_pending_target("common:/data/off.meta"), "disabled preset target is not loaded");
+    std::vector<vise_vfs::xml_patch::PatchDocument> docs;
+    std::vector<std::string> raws;
+    std::uint64_t generation = 0u;
+    check(!store.copy_patches("common:/data/off.meta", docs, raws, generation),
+          "disabled preset contributes no patch documents");
+    check(store.copy_patches("common:/data/on.meta", docs, raws, generation) && docs.size() == 1u,
+          "enabled preset contributes its patch");
+    check(store.copy_patches("common:/data/loose.meta", docs, raws, generation) && docs.size() == 1u,
+          "standalone patch contributes its document");
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
 #if defined(_WIN32)
 void test_current_process_module_enum() {
     constexpr std::size_t kStackModules = 1024u;
@@ -3600,6 +4082,10 @@ int main() {
     test_provider_session();
     test_path_normalization();
     test_config_parser();
+    test_meta_trace_path_filter();
+    test_xml_patch_store_and_layer1_skips();
+    test_xml_patch_store_skips_disabled_presets();
+    test_psin_publish_merged();
     test_directory_scan_and_hot_rescan();
     test_loose_device_vtable_routing();
     test_loose_device_concurrent_bind_unbind();
@@ -3619,6 +4105,7 @@ int main() {
     test_stream_path_and_map_guardrails();
     test_streaming_pool_headroom();
     test_audio_bank_stream_overrides_and_addons();
+    test_attach_retry();
     test_scarlett_loader_module_preference();
 #if defined(_WIN32)
     test_current_process_module_enum();

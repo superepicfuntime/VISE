@@ -366,11 +366,17 @@ class ViseManageTests(unittest.TestCase):
             self.assertTrue(parsed.ok, parsed.errors)
             self.assertFalse(parsed.config["hide_cursor"])
             self.assertFalse(parsed.config["auto_skip_intro"])
+            self.assertTrue(parsed.config["game_ui_phone"])
+            self.assertTrue(parsed.config["game_ui_text"])
         for key in ("hide_cursor", "auto_skip_intro"):
             self.assertIn(f"{key} = false", mod.DEFAULT_VISE_INI)
             parsed = mod.parse_vise_ini_text(f"[vise]\n{key} = true\n")
             self.assertTrue(parsed.ok, parsed.errors)
             self.assertTrue(parsed.config[key])
+        for key in ("game_ui_phone", "game_ui_text"):
+            parsed = mod.parse_vise_ini_text(f"[vise]\n{key} = false\n")
+            self.assertTrue(parsed.ok, parsed.errors)
+            self.assertFalse(parsed.config[key])
 
     def test_text_label_limits_in_vise_ini(self) -> None:
         spec = importlib.util.spec_from_file_location("vise_manage_text_labels", str(CLI_PATH))
@@ -380,7 +386,7 @@ class ViseManageTests(unittest.TestCase):
         spec.loader.exec_module(mod)
 
         default = mod.parse_vise_ini_text("[vise]\n")
-        self.assertEqual(default.config["text_label_max_overrides"], 256)
+        self.assertEqual(default.config["text_label_max_overrides"], 1024)
         self.assertEqual(default.config["text_label_store_kib"], 256)
         custom = mod.parse_vise_ini_text(
             "[vise]\ntext_label_max_overrides = 512\ntext_label_store_kib = 128\n"
@@ -410,6 +416,7 @@ class ViseManageTests(unittest.TestCase):
             "plugins/locales/de.json",
             "plugins/locales/es.json",
             "plugins/locales/fr.json",
+            "plugins/locales/ko-KR.json",
             "plugins/locales/pt-BR.json",
             "plugins/locales/ru.json",
             "plugins/locales/tr.json",
@@ -2824,6 +2831,57 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(faulted["status"], "warnings")
 
 
+    def test_doctor_accepts_dev_bridge_and_tracer_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            win_zip = root / "win.zip"
+            self._create_windows_bundle_zip(win_zip)
+            target = root / "runner"
+            self.assertEqual(
+                run_cli("install", "--target", str(target), "--bundle", str(win_zip)).returncode,
+                0,
+            )
+
+            def doctor(ini: str):
+                (target / "vise.ini").write_text(ini, encoding="utf-8")
+                res = run_cli("doctor", "--target", str(target), "--json")
+                return res.returncode, json.loads(res.stdout)["config"]
+
+            code, cfg = doctor(
+                "[vise]\ntick_hz = 60\n"
+                "[DEV_BRIDGE]\nenabled = true\nport = 8765\ntoken = \"\"\nbind = \"127.0.0.1\"\n"
+                "[tracer]\nenabled = true\nlog_file = trace.log\nport = anything\n"
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(cfg["ok"])
+            self.assertEqual(cfg["duplicate_keys"], [])
+
+            for line in ("enabled = yes", "port = 0", "bind = 0.0.0.0", "prot = 1", "port ="):
+                code, cfg = doctor(f"[dev_bridge]\n{line}\n")
+                self.assertEqual(code, 1, line)
+                self.assertFalse(cfg["ok"], line)
+
+            # Huge numbers are reported, not a traceback; leading zeros stay valid.
+            for section, key in (("dev_bridge", "port"), ("vise", "tick_hz")):
+                code, cfg = doctor(f"[{section}]\n{key} = {'9' * 5000}\n")
+                self.assertEqual(code, 1, key)
+                self.assertFalse(cfg["ok"], key)
+                code, cfg = doctor(f"[{section}]\n{key} = {'0' * 5000}60\n")
+                self.assertEqual(code, 0, key)
+
+            # Core folds ASCII only, so a Kelvin sign is not the 'k' in 'token'.
+            code, cfg = doctor("[dev_bridge]\nto\u212Aen = secret\n")
+            self.assertEqual(code, 1)
+
+            # A fresh install must not split a value at a Unicode line separator.
+            bundled = "[dev_bridge]\ntoken = \u2028secret\n"
+            spec = importlib.util.spec_from_file_location("vise_manage_ini_split", str(CLI_PATH))
+            vise_manage = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = vise_manage
+            spec.loader.exec_module(vise_manage)
+            written = vise_manage.apply_install_ini_defaults(bundled.encode("utf-8")).decode("utf-8")
+            self.assertIn("token = \u2028secret", written)
+
     def test_doctor_deep_vise_ini_validation_sections_duplicates_types_and_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -3840,6 +3898,59 @@ local api = require( --[[ shared API ]] "api")
                 snapshot(),
                 {"xinput1_4.dll": b"FOREIGN", "game.exe": b"GAME", "scripts/lib/util.luau": b"-- my edit\n"},
             )
+
+    def test_korean_locale_install_preserves_active_overrides(self) -> None:
+        rel = "plugins/locales/ko-KR.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle.zip"
+
+            def install(target: Path, version: bytes) -> None:
+                self._create_windows_bundle_zip(bundle)
+                with zipfile.ZipFile(bundle, "a") as archive:
+                    archive.writestr("VISE-Runner-Bundle-0.1.0-windows-x64/" + rel, version)
+                result = run_cli("install", "--target", str(target), "--bundle", str(bundle), "--platform", "windows")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            for case, data in (("edited", b"custom"), ("untracked", b"personal"), ("identical", b"three")):
+                with self.subTest(case=case):
+                    target = root / case
+                    pack = target / rel
+                    if case == "edited":
+                        install(target, b"one")
+                        install(target, b"two")
+                        self.assertEqual(pack.read_bytes(), b"two")
+                    pack.parent.mkdir(parents=True, exist_ok=True)
+                    pack.write_bytes(data)
+                    install(target, b"three")
+                    self.assertEqual(pack.read_bytes(), data)
+                    result = run_cli("uninstall", "--target", str(target))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(pack.read_bytes(), data)
+
+    def test_korean_locale_rollback_restores_previous_pack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            rel = "plugins/locales/ko-KR.json"
+            pack = target / rel
+            pack.parent.mkdir(parents=True)
+            pack.write_bytes(b"bundled")
+            backup = pack.with_name(pack.name + ".pre-vise.bak")
+            backup.write_bytes(b"personal")
+            record = target / ".vise-manage-manifest.json"
+            record.write_text(json.dumps({
+                "schema": "vise.manage-manifest.v1", "platform": "windows",
+                "files": [{"path": rel, "sha256": hashlib.sha256(pack.read_bytes()).hexdigest()}],
+            }), encoding="utf-8")
+            preview = run_cli("uninstall", "--target", str(target), "--dry-run")
+            self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
+            self.assertIn(rel, preview.stdout)
+            self.assertEqual(pack.read_bytes(), b"bundled")
+            self.assertTrue(record.exists())
+            result = run_cli("uninstall", "--target", str(target))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(pack.read_bytes(), b"personal")
+            self.assertFalse(record.exists())
 
     def test_uninstall_ignores_record_entries_vise_could_not_have_written(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

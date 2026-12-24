@@ -23,7 +23,7 @@ enum class GameTick : uint8_t {
     fixed,
 };
 
-inline constexpr uint32_t text_label_default_overrides = 256u;
+inline constexpr uint32_t text_label_default_overrides = 1024u;
 inline constexpr uint32_t text_label_min_overrides = 1u;
 inline constexpr uint32_t text_label_max_overrides_upper = 1024u;
 inline constexpr uint32_t text_label_default_store_kib = 256u;
@@ -81,6 +81,12 @@ struct CoreConfig {
     // exists and may draw the bottom-right "Outdated VISE" watermark.
     // When false, no request is made and the watermark stays hidden.
     bool update_reminder = true;
+    // Set false in vise.ini to skip installing the GameUI phone home/grid/item
+    // hook group (so VISE coexists with mods that hook the same phone functions).
+    bool game_ui_phone = true;
+    // Set false in vise.ini to skip installing the GameUI text lookup hook
+    // (title+0x37580D0) when coexisting with another mod hooking text lookup.
+    bool game_ui_text = true;
     uint32_t text_label_max_overrides = text_label_default_overrides;
     uint32_t text_label_store_kib = text_label_default_store_kib;
     std::string profiles_dir = "profiles";
@@ -90,6 +96,8 @@ struct CoreConfig {
     bool dev_bridge_enabled = false;
     uint16_t dev_bridge_port = dev_bridge_default_port;
     std::string dev_bridge_token;
+    // A token was configured but refused. The bridge must not start without one.
+    bool dev_bridge_token_rejected = false;
 };
 
 struct CoreConfigResult {
@@ -99,6 +107,9 @@ struct CoreConfigResult {
     std::string error;
 };
 
+// Trims one vise.ini line and drops its `#` or `;` comment, keeping either
+// character when it is part of a "quoted value".
+std::string_view strip_config_comment(std::string_view line) noexcept;
 CoreConfigResult parse_core_config(std::string_view ini_text);
 CoreConfigResult load_core_config_file(const std::filesystem::path& path);
 void apply_dev_bridge_env_overrides(CoreConfig& config);

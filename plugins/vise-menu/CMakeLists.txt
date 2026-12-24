@@ -236,6 +236,7 @@ add_library(vise_menu_asi SHARED
     src/overlay_d3d11.cpp
     src/overlay_dx12.cpp
     src/sandbox_toys.cpp
+    ../scarlett_image.cpp
     src/scarlett_runtime.cpp
     src/trainer.cpp
     src/training_levels.cpp
@@ -308,6 +309,10 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         NAME vise.offline.menu_plugin_smoke
         COMMAND vise_menu_offline_smoke $<TARGET_FILE:vise_menu_asi>
     )
+    add_test(
+        NAME vise.offline.menu_implicit_detach
+        COMMAND vise_menu_offline_smoke $<TARGET_FILE:vise_menu_asi> --implicit-detach
+    )
 
     add_executable(vise_menu_ui_tests
         ${vise_menu_saved_entities_sources}
@@ -321,6 +326,7 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         src/mission_catalog.cpp
         src/save_protection.cpp
         src/sandbox_toys.cpp
+        ../scarlett_image.cpp
         src/scarlett_runtime.cpp
         src/trainer.cpp
         src/training_levels.cpp

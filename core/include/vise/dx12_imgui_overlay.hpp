@@ -3,6 +3,7 @@
 #include <vise/dx12_hook_discovery.hpp>
 #include <vise/dx12_overlay_host.hpp>
 #include <vise/offline_core.hpp>
+#include <vise/overlay_hdr.hpp>
 #include <vise/vtable_hook.hpp>
 
 #include <array>
@@ -189,6 +190,75 @@ constexpr bool should_retarget_output_window(bool have_current,
     return !same_hwnd;
 }
 
+// Copy and compute queues, and a frame-gen proxy that is not the swapchain's
+// present queue, must not receive the overlay's backbuffer barriers.
+enum class OverlayQueueSighting : std::uint8_t {
+    ignore = 0,
+    provisional_direct,
+    authoritative_present,
+};
+
+// `list_type` is D3D12_COMMAND_LIST_TYPE. DIRECT is 0. A queue passed to
+// ResizeBuffers1's present-queue array is the swapchain's real present queue.
+constexpr OverlayQueueSighting classify_overlay_queue_sighting(int list_type,
+                                                              bool from_resize_present_queue) noexcept
+{
+    if (list_type != 0)
+        return OverlayQueueSighting::ignore;
+    if (from_resize_present_queue)
+        return OverlayQueueSighting::authoritative_present;
+    return OverlayQueueSighting::provisional_direct;
+}
+
+// Once the present queue is known, later ExecuteCommandLists calls must not
+// replace it. A different ResizeBuffers1 present queue still replaces it.
+enum class OverlayQueueUpdate : std::uint8_t {
+    keep = 0,
+    remember_provisional,
+    adopt_authoritative,
+};
+
+constexpr OverlayQueueUpdate classify_overlay_queue_update(OverlayQueueSighting sighting,
+                                                          bool have_authoritative,
+                                                          bool same_as_latched) noexcept
+{
+    if (sighting == OverlayQueueSighting::ignore)
+        return OverlayQueueUpdate::keep;
+    if (sighting == OverlayQueueSighting::authoritative_present) {
+        if (have_authoritative && same_as_latched)
+            return OverlayQueueUpdate::keep;
+        return OverlayQueueUpdate::adopt_authoritative;
+    }
+    if (have_authoritative || same_as_latched)
+        return OverlayQueueUpdate::keep;
+    return OverlayQueueUpdate::remember_provisional;
+}
+
+// One graphics command list cannot be Reset while a previous Execute is in
+// flight. Present then Present1, or a frame-gen extra present during a loading
+// hitch, hits that window. Skipping the draw keeps the backbuffer in PRESENT.
+constexpr bool overlay_command_list_is_reusable(std::uint64_t completed_fence,
+                                               std::uint64_t list_fence) noexcept
+{
+    return completed_fence >= list_fence;
+}
+
+// Kerosene and Streamline wrap IDXGISwapChain. The wrapper pointer and a
+// QueryInterface pointer can differ while IUnknown identity matches.
+constexpr bool same_swap_chain_identity(const void* bound,
+                                       const void* incoming,
+                                       const void* bound_unknown,
+                                       const void* incoming_unknown) noexcept
+{
+    if (bound == nullptr || incoming == nullptr)
+        return false;
+    if (bound == incoming)
+        return true;
+    if (bound_unknown == nullptr || incoming_unknown == nullptr)
+        return false;
+    return bound_unknown == incoming_unknown;
+}
+
 // C-ABI-compatible UI draw bridge backed by Dear ImGui.
 // Can be passed to plugins (e.g. vise-luau.asi) so they can render custom
 // windows, widgets, and screen-space HUD elements without linking ImGui.
@@ -328,6 +398,9 @@ public:
     static constexpr std::size_t present1_vtable_slot = 22u;
     static constexpr std::size_t resize_buffers_vtable_slot = Dx12SwapChainHook::resize_buffers_vtable_slot;
     static constexpr std::size_t resize_buffers1_vtable_slot = 39u;
+    // IDXGISwapChain3::SetColorSpace1. Games call this when the chain is HDR10
+    // or scRGB. The slot is hooked when frame-gen policy allows it.
+    static constexpr std::size_t set_color_space1_vtable_slot = 38u;
     static constexpr std::size_t execute_lists_vtable_slot = Dx12VtableDiscovery::command_queue_execute_lists_slot;
 
     using RenderCallback = void (*)(void* user);
@@ -422,7 +495,9 @@ public:
     void set_render_callback(RenderCallback callback, void* user = nullptr) noexcept;
     void set_render_fn(RenderFn fn);
     void set_hud_fn(RenderFn fn);
-    void set_key_fn(KeyFn fn, std::function<bool(uint32_t)> blocked = {});
+    using InputFilter = std::function<bool(uint32_t vk, bool pressed, int wheel_delta)>;
+    void set_key_fn(KeyFn fn, std::function<bool(uint32_t)> blocked = {},
+                    InputFilter filter = {});
     void set_core(vise::offline::Core* core,
                   vise::offline::Core::UiTabObserver observer = nullptr,
                   void* observer_ctx = nullptr) noexcept;
@@ -545,6 +620,8 @@ private:
                                                 UINT height,
                                                 DXGI_FORMAT new_format,
                                                 UINT swap_chain_flags);
+    static HRESULT WINAPI detour_set_color_space1(IDXGISwapChain3* swap_chain,
+                                                  DXGI_COLOR_SPACE_TYPE color_space);
     static HRESULT WINAPI detour_resize_buffers1(IDXGISwapChain3* swap_chain,
                                                  UINT buffer_count,
                                                  UINT width,
@@ -569,6 +646,7 @@ private:
                                     D3D12_GPU_DESCRIPTOR_HANDLE gpu);
 
     void on_execute_command_lists(ID3D12CommandQueue* queue) noexcept;
+    void note_resize_present_queue(IUnknown* const* present_queue) noexcept;
     void on_present(IDXGISwapChain* swap_chain) noexcept;
     void on_before_resize() noexcept;
     void on_after_resize_succeeded() noexcept;
@@ -639,12 +717,21 @@ private:
     void process_pending_screenshot() noexcept;
     void abort_pending_screenshot(const char* reason) noexcept;
     void release_screenshot_gpu_resources() noexcept;
+    void note_swapchain_color_space(int32_t color_space) noexcept;
+    int32_t query_output_color_space() noexcept;
+    void read_hdr_env() noexcept;
+    void log_hdr_state(uint32_t format, int hdr_mode) noexcept;
+    HRESULT bind_imgui_dx12(DXGI_FORMAT rtv_format) noexcept;
+    HRESULT ensure_hdr_pipeline(DXGI_FORMAT rtv_format) noexcept;
+    HRESULT ensure_hdr_targets(uint32_t width, uint32_t height, DXGI_FORMAT dst_format) noexcept;
+    void release_hdr_resources() noexcept;
 
     VtableHook present_hook_{};
     VtableHook present1_hook_{};
     VtableHook resize_buffers_hook_{};
     VtableHook resize_buffers1_hook_{};
     VtableHook execute_lists_hook_{};
+    VtableHook set_color_space_hook_{};
     HMODULE pinned_swapchain_module_ = nullptr;
     HMODULE pinned_queue_module_ = nullptr;
 
@@ -654,6 +741,9 @@ private:
     Microsoft::WRL::ComPtr<IDXGISwapChain3> hook_chain_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> hook_queue_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> observed_queue_;
+    std::atomic<bool> queue_latched_{false};
+    std::atomic<bool> queue_rebind_pending_{false};
+    bool present_queue_authoritative_ = false;
     std::atomic<bool> wrapped_{false};
 
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swap_chain_;
@@ -665,10 +755,33 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
     HANDLE fence_event_ = nullptr;
     std::atomic<UINT64> next_fence_value_{0u};
+    UINT64 command_list_fence_ = 0u;
     UINT rtv_descriptor_size_ = 0u;
     UINT srv_descriptor_size_ = 0u;
     std::bitset<srv_heap_capacity> srv_used_mask_{};
     DXGI_FORMAT rtv_format_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT imgui_rtv_format_ = DXGI_FORMAT_UNKNOWN;
+    std::atomic<int32_t> swapchain_color_space_{kOverlayColorSpaceUnknown};
+    int32_t output_color_space_ = kOverlayColorSpaceUnknown;
+    bool output_color_space_valid_ = false;
+    bool hdr_env_read_ = false;
+    bool hdr_env_off_ = false;
+    float hdr_paper_nits_ = kOverlayHdrPaperWhiteDefaultNits;
+    std::string hdr_log_signature_{};
+    bool hdr_pipeline_failed_ = false;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> hdr_root_{};
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> hdr_pso_{};
+    DXGI_FORMAT hdr_pso_format_ = DXGI_FORMAT_UNKNOWN;
+    Microsoft::WRL::ComPtr<ID3D12Resource> hdr_ui_target_{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> hdr_dst_copy_{};
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> hdr_rtv_heap_{};
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> hdr_srv_heap_{};
+    D3D12_CPU_DESCRIPTOR_HANDLE hdr_ui_rtv_{};
+    D3D12_GPU_DESCRIPTOR_HANDLE hdr_ui_srv_{};
+    D3D12_GPU_DESCRIPTOR_HANDLE hdr_dst_srv_{};
+    uint32_t hdr_target_width_ = 0u;
+    uint32_t hdr_target_height_ = 0u;
+    DXGI_FORMAT hdr_dst_format_ = DXGI_FORMAT_UNKNOWN;
     std::array<FrameSlot, max_buffers> buffers_{};
     std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, frame_ring_size> frame_allocators_{};
     std::array<UINT64, frame_ring_size> imgui_frame_fences_{};
@@ -694,6 +807,7 @@ private:
     RenderFn render_fn_{};
     RenderFn hud_fn_{};
     KeyFn key_fn_{};
+    InputFilter input_filter_{};
     std::function<bool(uint32_t)> key_blocked_{};
     std::atomic<bool> has_hud_fn_{false};
     std::atomic<bool> has_key_fn_{false};
@@ -743,6 +857,8 @@ private:
     std::atomic<bool> device_lost_noted_{false};
     Microsoft::WRL::ComPtr<ID3D12Device> lost_device_{};
     std::atomic<bool> extent_rejected_noted_{false};
+    std::atomic<bool> queue_adopt_noted_{false};
+    std::atomic<bool> list_busy_noted_{false};
 
     std::atomic<bool> installed_{false};
     std::atomic<bool> renderer_ready_{false};

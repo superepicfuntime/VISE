@@ -7142,6 +7142,7 @@ type ViseBuiltinNativeName =
     | "VISE::_SHOW_OBJECTIVE"
     | "VISE::_CLEAR_OBJECTIVE"
     | "VISE::_START_GPS_ROUTE"
+    | "VISE::_START_GPS_ROUTE_TO_BLIP"
     | "VISE::_SET_ENTITY_CAN_BREAK"
     | "VISE::_ADD_CASH"
     | "VISE::_GET_BANK_BALANCE"
@@ -7172,16 +7173,21 @@ type ViseBuiltinNativeName =
     | "VISE::_WARDROBE_GRANT"
     | "VISE::_WARDROBE_GRANT_V"
     | "VISE::_ITEM_INFO_PRELOAD"
+    | "VISE::_ITEM_OWN_KIT"
     | "VISE::_WARDROBE_SLOT_OF"
     | "VISE::_ITEM_SET_ADD_LIKE"
     | "VISE::_ITEM_SET_ADD_SECTION"
     | "VISE::_TEXT_SET"
     | "VISE::_ITEM_SET_NAME"
+    | "VISE::_ITEM_COST_SET"
+    | "VISE::_ITEM_COST_CLEAR"
     | "VISE::_STORE_ITEM_ADD"
     | "VISE::_ITEM_SET_ADD_TO_NODE"
     | "VISE::_STORE_ITEM_INFO"
     | "VISE::_STORE_OPEN_SECTION"
     | "VISE::_STORE_KIT_LOADED"
+    | "VISE::_STORE_ITEM_SHOW"
+    | "VISE::_GAME_MEMORY"
     | "VISE::_STORE_RACKS_WATCH"
     | "VISE::_STORE_COUNTER_OPEN"
     | "VISE::_PHONE_NOTIFY"
@@ -7868,6 +7874,7 @@ type ViseGameUiPhoneApi = {
     -- Unavailable on 1.0.2.1; returns (false, "not_supported").
     reminders: () -> (boolean, string?),
     app_lock: (id: number, locked: boolean) -> (boolean, string?),
+    app_dot: (id: number, on: boolean) -> (boolean, string?),
     label_watch: (hash: number, on: boolean?) -> (boolean, string?),
     label_show: (hash: number, shown: number) -> (boolean, string?),
     label_rows: (hash: number, on: boolean?, header: boolean?) -> (boolean, string?),
@@ -8252,6 +8259,34 @@ type ViseAnimPoseHandle = {
     hi: number,
 }
 
+-- One row of vise.anim.pose.set_many. Map form omits `bone` and uses the table
+-- key (a skeleton index, or a name such as "skel_head"). List form sets `bone`
+-- on the row. A row whose `bone` field is set is a list row, including when the
+-- key is 1. `{ [1] = { rot = ... } }` is bone 1. `{ { bone = 1, rot = ... } }`
+-- is a list row for bone 1. Bone 0 is the skeleton root.
+-- weight, additive, and ttl / ttl_ms are one value for the whole ped. A row
+-- that sets one of them sets it for every bone in the call. Two rows that
+-- disagree fail the call. ttl and ttl_ms are the same milliseconds field.
+type ViseAnimPoseBatchBone = {
+    bone: (number | string)?,
+    rot: ViseAnimPoseQuat?,
+    pos: ViseAnimPoseVec3?,
+    scale: (ViseAnimPoseVec3 | number)?,
+    weight: number?,
+    additive: boolean?,
+    ttl: number?,
+    ttl_ms: number?,
+}
+
+-- Defaults for weight, additive, and ttl / ttl_ms when a bone row omits them.
+-- Does not supply rot, pos, or scale.
+type ViseAnimPoseSharedOptions = {
+    weight: number?,
+    additive: boolean?,
+    ttl: number?,
+    ttl_ms: number?,
+}
+
 type ViseAnimPoseApi = {
     -- Ped accepts a 16-byte binary handle (the string from native "->h": little-endian
     -- lo then hi), a { lo, hi } table, a 32-hex-digit string of lo then hi (optional
@@ -8263,6 +8298,17 @@ type ViseAnimPoseApi = {
     -- Options need rot, pos, or scale.
     -- False plus "anim pose service unavailable" when the host has not bound vise.anim_pose.v1.
     set: (ped: number | string | ViseAnimPoseHandle, bone: number | string, opts: ViseAnimPoseOptions?) -> (boolean, string?),
+    -- Writes every bone on one ped with one ped resolve and one snapshot.
+    -- `bones` is a map `{ [bone] = { rot, pos, scale, ... } }` or a list
+    -- `{ { bone = bone, rot, pos, scale }, ... }`. An empty table returns
+    -- false, "pose batch is empty". A bone name that is not on the ped returns
+    -- false, "bone_not_found" and does not change the pose. An index at or past
+    -- the bone count returns false, "bone_out_of_range" the same way. The same
+    -- bone twice keeps the last row. Weight, additive, and ttl / ttl_ms are
+    -- stored once on the ped. shared_opts fills any a row omits. A row that
+    -- sets one of them sets it for the whole ped. Two explicit values that
+    -- differ return false, "pose_option_conflict", and do not publish.
+    set_many: (ped: number | string | ViseAnimPoseHandle, bones: { [number | string]: ViseAnimPoseBatchBone } | { ViseAnimPoseBatchBone }, shared_opts: ViseAnimPoseSharedOptions?) -> (boolean, string?),
     -- No bone clears every override on the ped. A bone clears that one bone.
     clear: (ped: number | string | ViseAnimPoseHandle, bone: (number | string)?) -> (boolean, string?),
     -- Drops every override this script published.

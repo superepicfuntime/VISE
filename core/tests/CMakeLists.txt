@@ -174,6 +174,31 @@ endif()
 add_test(NAME vise.core.clothing_inventory COMMAND vise_clothing_inventory_tests)
 set_tests_properties(vise.core.clothing_inventory PROPERTIES TIMEOUT 15)
 
+add_executable(vise_native_store_tests native_store_tests.cpp)
+target_link_libraries(vise_native_store_tests PRIVATE vise::offline_core)
+target_compile_features(vise_native_store_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_native_store_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_native_store_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.native_store COMMAND vise_native_store_tests)
+add_test(NAME vise.core.native_store_mismatch COMMAND vise_native_store_tests mismatch)
+set_tests_properties(vise.core.native_store vise.core.native_store_mismatch PROPERTIES TIMEOUT 15)
+
+add_executable(vise_native_items_preload_tests native_items_preload_tests.cpp)
+target_link_libraries(vise_native_items_preload_tests PRIVATE vise::offline_core)
+target_compile_features(vise_native_items_preload_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_native_items_preload_tests PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_native_items_preload_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME vise.core.native_items_preload COMMAND vise_native_items_preload_tests)
+set_tests_properties(vise.core.native_items_preload PROPERTIES TIMEOUT 15)
+# Both synthetic images register the item lookup beside the preload file.
+set_tests_properties(vise.core.native_items_preload vise.core.native_store PROPERTIES RESOURCE_LOCK item_preload)
+
 add_executable(vise_overlay_boot_gate_tests
     overlay_boot_gate_tests.cpp
 )
@@ -252,6 +277,19 @@ endif()
 add_test(NAME vise.core.update_reminder COMMAND vise_update_reminder_tests)
 set_tests_properties(vise.core.update_reminder PROPERTIES TIMEOUT 15)
 
+add_executable(vise_overlay_hdr_tests
+    overlay_hdr_tests.cpp
+)
+target_link_libraries(vise_overlay_hdr_tests PRIVATE vise::offline_core)
+target_compile_features(vise_overlay_hdr_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_overlay_hdr_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_overlay_hdr_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.overlay_hdr COMMAND vise_overlay_hdr_tests)
+set_tests_properties(vise.core.overlay_hdr PROPERTIES TIMEOUT 15)
+
 if(WIN32)
     add_executable(vise_mapped_image_tests mapped_image_tests.cpp)
     target_link_libraries(vise_mapped_image_tests PRIVATE vise::offline_core)
@@ -310,11 +348,14 @@ add_custom_target(vise_core_tests DEPENDS
     vise_social_feed_tests
     vise_log_writer_tests
     vise_clothing_inventory_tests
+    vise_native_items_preload_tests
+    vise_native_store_tests
     vise_overlay_boot_gate_tests
     vise_frame_gen_compat_tests
     vise_item_catalog_tests
     vise_weapon_register_tests
     vise_vehicle_mod_shop_tests
+    vise_overlay_hdr_tests
     vise_mod_package_tests
 )
 if(TARGET vise_mapped_image_tests)

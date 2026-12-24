@@ -350,9 +350,10 @@ bool unit_storage_and_input()
 
         // GameInput snapshot normalization: GameInputGamepadButtons bits
         // (A=0x4, B=0x8, X=0x10, Y=0x20, DPad=0x40..0x200, shoulders=0x400/0x800,
-        // sticks=0x1000/0x2000, Menu=0x1, View=0x2) and native up-positive sticks.
+        // sticks=0x1000/0x2000, Menu=0x1, View=0x2), native up-positive sticks and
+        // the same left/right dead zones as XInput and SDL3.
         const PadState gi_all = make_game_input_pad_state(
-            0x3FFFu, 0.5f, 0.9f, 0.25f, -0.5f, 0.75f, -1.0f);
+            0x3FFFu, 0.5f, 0.9f, 1.0f, -1.0f, 0.5f, -0.25f);
         CHECK(gi_all.connected);
         CHECK(gi_all.type == PadType::Generic);
         CHECK(gi_all.backend == PadBackendKind::GameInput);
@@ -362,10 +363,17 @@ bool unit_storage_and_input()
                pad_dpad_down | pad_dpad_left | pad_dpad_right | pad_left_shoulder |
                pad_right_shoulder | pad_left_stick | pad_right_stick | pad_left_trigger |
                pad_right_trigger));
-        CHECK(gi_all.axes[pad_axis_lx] == 0.25f && gi_all.axes[pad_axis_ly] == -0.5f);
-        CHECK(gi_all.axes[pad_axis_rx] == 0.75f && gi_all.axes[pad_axis_ry] == -1.0f);
+        CHECK(gi_all.axes[pad_axis_lx] == 1.0f && gi_all.axes[pad_axis_ly] == -1.0f);
+        CHECK(gi_all.axes[pad_axis_rx] > 0.31f && gi_all.axes[pad_axis_rx] < 0.33f);
+        CHECK(gi_all.axes[pad_axis_ry] == 0.0f);
         CHECK(gi_all.axes[pad_axis_lt] > 0.49f && gi_all.axes[pad_axis_lt] < 0.51f);
         CHECK(gi_all.axes[pad_axis_rt] > 0.89f && gi_all.axes[pad_axis_rt] < 0.91f);
+
+        // Stick drift inside the left/right dead zones is removed.
+        const PadState gi_drift =
+            make_game_input_pad_state(0u, 0.0f, 0.0f, 0.1f, -0.2f, 0.2f, -0.25f);
+        CHECK(gi_drift.axes[pad_axis_lx] == 0.0f && gi_drift.axes[pad_axis_ly] == 0.0f);
+        CHECK(gi_drift.axes[pad_axis_rx] == 0.0f && gi_drift.axes[pad_axis_ry] == 0.0f);
 
         // Under the trigger threshold, clamped/non-finite axes become 0, unknown bits ignored.
         const PadState gi_rest =
@@ -13097,6 +13105,8 @@ bool phone_home_apps_tests()
             end
             local ok, reason = phone.open_app("missing")
             assert(ok == false and reason == "not_supported")
+            ok, reason = phone.app_dot(19, true)
+            assert(ok == false and reason == "not_supported")
             vise.log("PHONE_APP_LEGACY")
         )lua") == VISE_OK);
         CHECK(legacy_host.core.dispatch(0.016) == VISE_OK);
@@ -13278,9 +13288,18 @@ bool phone_home_apps_tests()
                 GameUI.update()
                 if tick == 1 then
                     for i = 1, 4 do register_app(i) end
+                    local dot = vise.gameui.phone.app_dot
+                    local ok, why = dot(999, true)
+                    assert(ok == false and why == "not_found")
+                    ok, why = dot(ids[3], 1)
+                    assert(ok == false and why == "invalid_arg")
+                    ok, why = dot("3", true)
+                    assert(ok == false and why == "invalid_arg")
+                    assert(dot(ids[3], true))
                     vise.log("MP_SINGLE_READY")
                 elseif tick == 2 then
                     assert(opened[3] == 1)
+                    assert(vise.gameui.phone.app_dot(ids[3], false))
                     for i = 5, 10 do register_app(i) end
                     vise.log("MP_TEN_READY")
                 elseif tick == 3 then
@@ -13289,6 +13308,8 @@ bool phone_home_apps_tests()
                     for i = 5, 10 do
                         assert(GameUI.phone.remove("app", ids[i]))
                     end
+                    local ok, why = vise.gameui.phone.app_dot(ids[5], true)
+                    assert(ok == false and why == "not_found")
                     vise.log("MP_COLLAPSED")
                 elseif tick == 4 then
                     -- Register up to 32 apps total and confirm 33rd is bounded
@@ -13368,6 +13389,9 @@ bool phone_home_apps_tests()
         fill_grid();
         CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 16u);
         CHECK(tile_id(12u) != vise::core::phone_pager_app_id);
+        auto* const third_wrapper = *reinterpret_cast<uint8_t**>(array + 0x28u + 14u * 8u);
+        auto* const third_item = *reinterpret_cast<uint8_t**>(third_wrapper + 8u);
+        CHECK(third_item[0x18u] == 1u);
         // A duplicate focus before the queue drains must not deliver app #3
         // twice. The following script tick checks its callback count.
         uint32_t repeated_focus[6] = {0x984750E7u, 14u, tile_id(14u)};
@@ -13404,6 +13428,7 @@ bool phone_home_apps_tests()
         // later page parks all 12 faded wrappers: pages of 4, 4 and 2.
         CHECK(mp_host.core.dispatch(0.016) == VISE_OK);
         CHECK(has_info(mp_host.logs, "MP_TEN_READY"));
+        CHECK(third_item[0x18u] == 0u);
         reset_grid();
         fill_grid();
         CHECK(*reinterpret_cast<uint32_t*>(list + 0x10u) == 16u);
@@ -14861,6 +14886,8 @@ bool phone_call_screen_tests()
         uint64_t icon_key = 0u;
         uint64_t bg_key = 0u;
         uint32_t end_calls = 0u;
+        uint32_t groups = 0u;
+        int32_t choice = 0;
     } state;
 
     vise_gameui_api_v1 bridge{};
@@ -15079,6 +15106,82 @@ bool phone_call_screen_tests()
         CHECK(has_info(host.logs, "CALL_FACADE_OK"));
         CHECK(state.caller == "Contract Broker" && state.status_text == "Connected" &&
               state.icon_key == 0xABCDu && state.end_calls >= 1u);
+        host.plugin.stop();
+        CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+    }
+    // Drive PhoneComms through the native call bridge without creating legacy prompt groups.
+    {
+        state = {};
+        state.supported = true;
+        bridge.group_show = [](void* ctx, const char*, const char* const*,
+                               uint32_t, uint32_t* id) -> vise_status_t {
+            auto& s = *static_cast<CallBridge*>(ctx);
+            *id = ++s.groups;
+            return VISE_OK;
+        };
+        bridge.group_poll = [](void*, uint32_t, int32_t* choice) -> vise_status_t {
+            *choice = 0;
+            return VISE_OK;
+        };
+        bridge.group_close = [](void*, uint32_t) -> vise_status_t { return VISE_OK; };
+        TempDir dir("phone-comms-input");
+        std::error_code ec;
+        CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+        std::string source;
+        CHECK(read_file_text(std::filesystem::path(luau_examples_dir).parent_path() /
+                             "lib/phone_comms.luau", source));
+        CHECK(dir.write("lib/phone_comms.luau", source));
+        CHECK(dir.write("incoming.luau", R"lua(
+            local calls = require("phone_comms")
+            local sam = calls.contact({ id = "sam", name = "Sam", callable = false })
+            local tick = 0
+            vise.on_tick(function()
+                tick += 1
+                if tick == 1 then
+                    assert(calls.incoming_call(sam, {
+                        on_answer = function() vise.log("ANSWERED") end,
+                        on_decline = function() vise.log("DECLINED") end,
+                        on_hangup = function(_, why) vise.log("ENDED " .. why) end,
+                    }))
+                elseif tick == 2 then
+                    assert(sam:answer())
+                elseif tick == 7 then
+                    assert(sam:hangup())
+                elseif tick == 8 then
+                    assert(calls.incoming_call(sam, {
+                        on_answer = function() vise.log("ANSWERED") end,
+                        on_decline = function() vise.log("DECLINED") end,
+                        on_hangup = function(_, why) vise.log("ENDED " .. why) end,
+                    }))
+                elseif tick == 9 then
+                    assert(sam:decline())
+                end
+            end)
+        )lua"));
+        Host host;
+        CHECK(host.start() && host.set_gameui_bridge != nullptr);
+        CHECK(host.set_gameui_bridge(&bridge) == VISE_OK && host.watch(dir.path) == VISE_OK);
+        // Wait for watcher to load incoming.luau and ring through native call bridge (no generic prompt group).
+        for (int i = 0; i < 4 && state.state != VISE_GAMEUI_PHONE_CALL_RINGING; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(state.groups == 0u && state.state == VISE_GAMEUI_PHONE_CALL_RINGING);
+        // Tick 2: answer transitions to connected with 00:00 timer.
+        CHECK(host.core.dispatch(0.25) == VISE_OK && has_info(host.logs, "ANSWERED"));
+        CHECK(state.groups == 0u && state.state == VISE_GAMEUI_PHONE_CALL_CONNECTED &&
+              state.status_text == "00:00");
+        // Ticks 3..6: 1.0s elapsed updates timer to 00:01.
+        for (int i = 0; i < 4; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        CHECK(state.status_text == "00:01");
+        // Tick 7: hangup ends call #1.
+        CHECK(host.core.dispatch(0.25) == VISE_OK && has_info(host.logs, "ENDED hangup"));
+        // Tick 8: call #2 rings.
+        CHECK(host.core.dispatch(0.25) == VISE_OK &&
+              state.state == VISE_GAMEUI_PHONE_CALL_RINGING && state.groups == 0u);
+        // Tick 9: decline ends call #2.
+        CHECK(host.core.dispatch(0.25) == VISE_OK && has_info(host.logs, "DECLINED"));
+        CHECK(state.end_calls == 2u && !state.active_id && has_info(host.logs, "ENDED decline"));
+        CHECK(state.groups == 0u);
         host.plugin.stop();
         CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
     }
@@ -17701,6 +17804,376 @@ bool anim_pose_handle_bone_tests()
     return true;
 }
 
+struct PoseManyHandle {
+    uint64_t lo = 0u;
+    uint64_t hi = 0u;
+    uint64_t owner = 0u;
+    vise_anim_pose_override_v1 ov{};
+};
+
+struct PoseManyBatch {
+    uint64_t lo = 0u;
+    uint64_t hi = 0u;
+    uint64_t owner = 0u;
+    std::vector<vise_anim_pose_override_v1> rows;
+};
+
+struct PoseManyCapture {
+    std::vector<PoseManyBatch> batches;
+    std::vector<PoseManyHandle> handles;
+    int public_sets = 0;
+    int bone_count_calls = 0;
+    int ped_from_handle_calls = 0;
+    int publish_calls = 0;
+};
+
+vise_status_t VISE_CALL pose_many_public_set(void* ctx, uint64_t, uint64_t,
+                                             const vise_anim_pose_override_v1*) noexcept
+{
+    ++static_cast<PoseManyCapture*>(ctx)->public_sets;
+    return VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL pose_many_public_clear(void*, uint64_t) noexcept
+{
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_many_clear_owner(void*, uint64_t) noexcept
+{
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_many_clear_ped_handle(void*, uint64_t, uint64_t) noexcept
+{
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_many_clear_bone_handle(void*, uint64_t, uint64_t, uint32_t) noexcept
+{
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_many_handle_set(void* ctx, uint64_t ped_lo, uint64_t ped_hi, uint64_t owner,
+                                            const vise_anim_pose_override_v1* ov) noexcept
+{
+    auto& cap = *static_cast<PoseManyCapture*>(ctx);
+    if (ov == nullptr)
+        return VISE_ERR_INVALID_ARG;
+    PoseManyHandle slot;
+    slot.lo = ped_lo;
+    slot.hi = ped_hi;
+    slot.owner = owner;
+    slot.ov = *ov;
+    cap.handles.push_back(slot);
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_many_batch(void* ctx, uint64_t ped_lo, uint64_t ped_hi, uint64_t owner,
+                                       const vise_anim_pose_override_v1* overrides, uint32_t count) noexcept
+{
+    auto& cap = *static_cast<PoseManyCapture*>(ctx);
+    ++cap.ped_from_handle_calls;
+    ++cap.publish_calls;
+    if (overrides == nullptr || count == 0u || count > 64u)
+        return VISE_ERR_INVALID_ARG;
+    PoseManyBatch batch;
+    batch.lo = ped_lo;
+    batch.hi = ped_hi;
+    batch.owner = owner;
+    batch.rows.assign(overrides, overrides + count);
+    cap.batches.push_back(std::move(batch));
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL pose_many_bone_count(void* ctx, uint64_t, uint64_t, uint32_t* out_count) noexcept
+{
+    if (out_count == nullptr)
+        return VISE_ERR_INVALID_ARG;
+    ++static_cast<PoseManyCapture*>(ctx)->bone_count_calls;
+    *out_count = 48u;
+    return VISE_OK;
+}
+
+const vise_anim_pose_override_v1* find_pose_row(const PoseManyBatch& batch, uint32_t bone)
+{
+    const vise_anim_pose_override_v1* found = nullptr;
+    for (const vise_anim_pose_override_v1& row : batch.rows) {
+        if (row.bone == bone)
+            found = &row;
+    }
+    return found;
+}
+
+bool pose_rows_are_bones(const PoseManyBatch& batch, uint32_t count)
+{
+    if (batch.rows.size() != count)
+        return false;
+    std::vector<int> seen(count, 0);
+    for (const vise_anim_pose_override_v1& row : batch.rows) {
+        if (row.bone >= count)
+            return false;
+        ++seen[row.bone];
+    }
+    for (int hits : seen) {
+        if (hits != 1)
+            return false;
+    }
+    return true;
+}
+
+bool anim_pose_set_many_tests()
+{
+    PoseManyCapture capture;
+    vise::AnimPoseApiExt api{};
+    api.base.size = static_cast<uint32_t>(sizeof(api));
+    api.base.ctx = &capture;
+    api.base.set_override = &pose_many_public_set;
+    api.base.clear_ped = &pose_many_public_clear;
+    api.base.clear_owner = &pose_many_clear_owner;
+    api.base.is_hook_active = &pose_scale_test_active;
+    api.set_override_handle = &pose_many_handle_set;
+    api.clear_ped_handle = &pose_many_clear_ped_handle;
+    api.clear_bone_handle = &pose_many_clear_bone_handle;
+    api.bone_count = &pose_many_bone_count;
+    api.resolve_bone_name = &pose_handle_resolve_name;
+    api.set_overrides_batch = &pose_many_batch;
+
+    {
+    Host host;
+    const auto bind = host.module.symbol<vise_luau_set_anim_pose_bridge_fn>("vise_luau_set_anim_pose_bridge");
+    CHECK(bind != nullptr);
+    CHECK(host.start());
+    CHECK(bind(&api.base) == VISE_OK);
+    CHECK(host.queue(R"lua(
+        local function fails_with(fn, needle)
+            local ok, err = pcall(fn)
+            assert(ok == false, "expected an error")
+            assert(string.find(tostring(err), needle, 1, true) ~= nil, tostring(err))
+        end
+        local function u64le(n)
+            local parts = {}
+            for i = 1, 8 do
+                parts[i] = string.char(n % 256)
+                n = math.floor(n / 256)
+            end
+            return table.concat(parts)
+        end
+        local lo = 17
+        local hi = 34
+        local h1 = u64le(lo) .. u64le(hi)
+        assert(#h1 == 16)
+
+        local ok, err = vise.anim.pose.set_many(11, {})
+        assert(ok == false and err == "pose batch is empty", tostring(err))
+        fails_with(function() vise.anim.pose.set_many(11, "nope") end, "table")
+
+        ok, err = vise.anim.pose.set_many(h1, {
+            [0] = { rot = { x = 0, y = 0, z = 0, w = 1 } },
+            [1] = { pos = { x = 1, y = 2, z = 3 } },
+        })
+        assert(ok == true, tostring(err))
+
+        ok, err = vise.anim.pose.set_many({ lo = lo, hi = hi }, {
+            [1] = { rot = { x = 0, y = 0, z = 0, w = 1 } },
+        })
+        assert(ok == true, tostring(err))
+
+        ok, err = vise.anim.pose.set_many("00000000000000110000000000000022", {
+            { bone = 3, scale = 1.5 },
+        })
+        assert(ok == true, tostring(err))
+
+        ok, err = vise.anim.pose.set_many(h1, {
+            { bone = 4, scale = 1 },
+            { bone = 4, scale = 3 },
+        })
+        assert(ok == true, tostring(err))
+
+        local ten = {}
+        for i = 0, 9 do
+            ten[i] = { pos = { x = i, y = 0, z = 0 } }
+        end
+        ok, err = vise.anim.pose.set_many(h1, ten)
+        assert(ok == true, tostring(err))
+
+        local wide = {}
+        for i = 0, 31 do
+            wide[i] = { scale = 1 }
+        end
+        ok, err = vise.anim.pose.set_many(h1, wide)
+        assert(ok == true, tostring(err))
+
+        ok, err = vise.anim.pose.set_many(h1, {
+            [5] = { rot = { x = 0, y = 0, z = 0, w = 1 }, weight = 0.5 },
+            skel_head = { pos = { x = 0, y = 0, z = 0.5 } },
+        }, { weight = 0.25, additive = true, ttl_ms = 500 })
+        assert(ok == true, tostring(err))
+
+        ok, err = vise.anim.pose.set_many(h1, {
+            [0] = { rot = { x = 0, y = 0, z = 0, w = 1 }, weight = 0.25 },
+            [1] = { rot = { x = 0, y = 0, z = 0, w = 1 }, weight = 0.5 },
+        })
+        assert(ok == false and err == "pose_option_conflict", tostring(err))
+
+        ok, err = vise.anim.pose.set(h1, 2, { scale = 1.5 })
+        assert(ok == true, tostring(err))
+
+        ok, err = vise.anim.pose.set_many(h1, {
+            [0] = { scale = 1 },
+            [1] = { scale = 1 },
+            missing_bone = { scale = 1 },
+            skel_head = { scale = 1 },
+            [3] = { scale = 1 },
+        })
+        assert(ok == false and err == "bone_not_found", tostring(err))
+
+        ok, err = vise.anim.pose.set_many(h1, {
+            [0] = { scale = 1 },
+            [48] = { scale = 1 },
+        })
+        assert(ok == false and err == "bone_out_of_range", tostring(err))
+
+        fails_with(function()
+            vise.anim.pose.set_many(h1, {
+                [0] = { scale = 1, ttl = 10, ttl_ms = 20 },
+            })
+        end, "conflicts")
+        vise.log("pose_set_many_ok")
+    )lua") == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
+    CHECK(host.logs.last_info() == "pose_set_many_ok");
+    CHECK(capture.public_sets == 0);
+    CHECK(capture.batches.size() == 7u);
+    CHECK(capture.ped_from_handle_calls == 7);
+    CHECK(capture.publish_calls == 7);
+    CHECK(capture.bone_count_calls == 10);
+    CHECK(capture.handles.size() == 1u);
+
+    std::size_t row_total = 0u;
+    for (const PoseManyBatch& batch : capture.batches) {
+        CHECK(batch.lo == 17u && batch.hi == 34u);
+        CHECK(batch.owner != 0u);
+        row_total += batch.rows.size();
+    }
+    CHECK(row_total == 50u);
+    CHECK(capture.ped_from_handle_calls == 7);
+
+    const PoseManyBatch& roots = capture.batches[0];
+    CHECK(roots.rows.size() == 2u);
+    const vise_anim_pose_override_v1* bone0 = find_pose_row(roots, 0u);
+    const vise_anim_pose_override_v1* bone1 = find_pose_row(roots, 1u);
+    CHECK(bone0 != nullptr && bone1 != nullptr);
+    CHECK(bone0->flags == static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_ROTATION));
+    CHECK(bone0->rot_w == 1.0f);
+    CHECK(bone1->flags == static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_TRANSLATION));
+    CHECK(bone1->pos_x == 1.0f && bone1->pos_y == 2.0f && bone1->pos_z == 3.0f);
+
+    CHECK(capture.batches[1].rows.size() == 1u);
+    CHECK(capture.batches[1].rows[0].bone == 1u);
+    CHECK(capture.batches[1].rows[0].flags == static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_ROTATION));
+
+    CHECK(capture.batches[2].rows.size() == 1u);
+    CHECK(capture.batches[2].rows[0].bone == 3u);
+    CHECK(capture.batches[2].rows[0].flags == static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_SCALE));
+    CHECK(capture.batches[2].rows[0].scale_x == 1.5f);
+    CHECK(capture.batches[2].rows[0].scale_y == 1.5f);
+    CHECK(capture.batches[2].rows[0].scale_z == 1.5f);
+
+    CHECK(capture.batches[3].rows.size() == 2u);
+    CHECK(capture.batches[3].rows[0].bone == 4u && capture.batches[3].rows[1].bone == 4u);
+    CHECK(capture.batches[3].rows[0].scale_x == 1.0f);
+    CHECK(capture.batches[3].rows[1].scale_x == 3.0f);
+
+    CHECK(pose_rows_are_bones(capture.batches[4], 10u));
+    const vise_anim_pose_override_v1* bone7 = find_pose_row(capture.batches[4], 7u);
+    CHECK(bone7 != nullptr && bone7->pos_x == 7.0f);
+    CHECK(pose_rows_are_bones(capture.batches[5], 32u));
+
+    const PoseManyBatch& shared = capture.batches[6];
+    CHECK(shared.rows.size() == 2u);
+    const vise_anim_pose_override_v1* weighted = find_pose_row(shared, 5u);
+    const vise_anim_pose_override_v1* head = find_pose_row(shared, 2u);
+    CHECK(weighted != nullptr && head != nullptr);
+    const uint32_t additive_rot = static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_ROTATION) |
+                                  static_cast<uint32_t>(VISE_ANIM_POSE_ADDITIVE);
+    const uint32_t additive_pos = static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_TRANSLATION) |
+                                  static_cast<uint32_t>(VISE_ANIM_POSE_ADDITIVE);
+    CHECK(weighted->flags == additive_rot);
+    CHECK(head->flags == additive_pos);
+    CHECK(weighted->weight == 0.5f && head->weight == 0.5f);
+    CHECK(weighted->ttl_ms == 500 && head->ttl_ms == 500);
+    CHECK(head->pos_z == 0.5f);
+
+    const PoseManyHandle& prior = capture.handles[0];
+    CHECK(prior.lo == 17u && prior.hi == 34u);
+    CHECK(prior.owner != 0u);
+    CHECK(prior.ov.bone == 2u);
+    CHECK(prior.ov.flags == static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_SCALE));
+    CHECK(prior.ov.scale_x == 1.5f && prior.ov.scale_y == 1.5f && prior.ov.scale_z == 1.5f);
+    host.plugin.stop();
+    }
+
+    PoseManyCapture older;
+    vise::AnimPoseApiExt old_api{};
+    old_api.base.size = static_cast<uint32_t>(offsetof(vise::AnimPoseApiExt, set_overrides_batch));
+    old_api.base.ctx = &older;
+    old_api.base.set_override = &pose_many_public_set;
+    old_api.base.clear_ped = &pose_many_public_clear;
+    old_api.base.clear_owner = &pose_many_clear_owner;
+    old_api.base.is_hook_active = &pose_scale_test_active;
+    old_api.set_override_handle = &pose_many_handle_set;
+    old_api.clear_ped_handle = &pose_many_clear_ped_handle;
+    old_api.clear_bone_handle = &pose_many_clear_bone_handle;
+    old_api.bone_count = &pose_many_bone_count;
+    old_api.resolve_bone_name = &pose_handle_resolve_name;
+
+    Host fallback;
+    const auto bind_old = fallback.module.symbol<vise_luau_set_anim_pose_bridge_fn>("vise_luau_set_anim_pose_bridge");
+    CHECK(bind_old != nullptr);
+    CHECK(fallback.start());
+    CHECK(bind_old(&old_api.base) == VISE_OK);
+    CHECK(fallback.queue(R"lua(
+        local function u64le(n)
+            local parts = {}
+            for i = 1, 8 do
+                parts[i] = string.char(n % 256)
+                n = math.floor(n / 256)
+            end
+            return table.concat(parts)
+        end
+        local h1 = u64le(17) .. u64le(34)
+        local ok, err = vise.anim.pose.set_many(h1, {
+            { bone = 0, scale = 1 },
+            { bone = 1, scale = 1 },
+            { bone = 2, rot = { x = 0, y = 0, z = 0, w = 1 } },
+        })
+        assert(ok == true, tostring(err))
+        ok, err = vise.anim.pose.set(h1, 4, { scale = 1 })
+        assert(ok == true, tostring(err))
+        vise.log("pose_set_many_fallback_ok")
+    )lua") == VISE_OK);
+    CHECK(fallback.core.dispatch(0.016) == VISE_OK);
+    CHECK(fallback.logs.reload_failures == 0u && fallback.logs.tick_failures == 0u);
+    CHECK(fallback.logs.last_info() == "pose_set_many_fallback_ok");
+    CHECK(older.batches.empty());
+    CHECK(older.ped_from_handle_calls == 0);
+    CHECK(older.publish_calls == 0);
+    CHECK(older.public_sets == 0);
+    CHECK(older.bone_count_calls == 2);
+    CHECK(older.handles.size() == 4u);
+    CHECK(older.handles[0].ov.bone == 0u);
+    CHECK(older.handles[1].ov.bone == 1u);
+    CHECK(older.handles[2].ov.bone == 2u);
+    CHECK(older.handles[2].ov.flags == static_cast<uint32_t>(VISE_ANIM_POSE_WRITE_ROTATION));
+    CHECK(older.handles[3].ov.bone == 4u);
+    CHECK(older.handles[3].lo == 17u && older.handles[3].hi == 34u);
+    CHECK(older.handles[0].owner != 0u);
+    fallback.plugin.stop();
+    return true;
+}
+
 bool dev_bridge_tests()
 {
     auto parse_obj = [](std::string_view json, vise::luau::DataObject& out_obj) -> bool {
@@ -19679,7 +20152,10 @@ int main(int argc, char** argv)
     if (scenario == "v070")
         return v070_api_tests() ? 0 : 1;
     if (scenario == "anim")
-        return anim_library_tests() && anim_pose_scale_tests() && anim_pose_handle_bone_tests() ? 0 : 1;
+        return anim_library_tests() && anim_pose_scale_tests() && anim_pose_handle_bone_tests() &&
+                       anim_pose_set_many_tests()
+                   ? 0
+                   : 1;
     if (scenario == "vehicle_addons")
         return vehicle_addons_tests() ? 0 : 1;
     if (scenario == "weapon_catalog")

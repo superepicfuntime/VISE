@@ -10,19 +10,95 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.9.6] - 2026-12-21
 
-Fork release. Includes the latest upstream changes plus the fork's optional pause ordering and guarded save bridge.
+Fork history. The fork's optional pause ordering and guarded save bridge remain opt-in.
+Stock VISE 0.9.8 and later provides pause-row reentry and stock top-level placement; prefer
+stock VISE for ViseTweaks unless an optional fork-only feature is required.
 
 - **Windows runner startup:** VISE no longer refuses to install its script hook when Windows lists an inaccessible kernel-only thread with no user-mode start address. Ordinary inaccessible threads still fail closed.
 - **Steam overlay compatibility:** automatic mode leaves the shared DXGI/D3D12 hooks untouched when Steam's renderer is loaded, even if a VISE HUD is registered. VISE Menu keeps its external D3D11 overlay; `frame_gen_compat = off` remains an explicit override.
 
 ### Fixed
 
-- **Pause routing after stock Save (`c245aca7`):** preserves the top-level pause router when the stock Save screen rebinds it, and recovers a replacement router only when its shape matches the previous top-level router. Native rows such as ViseTweaks' Save and Quit and Quit Game no longer fall through to stock Settings or Save after saving without closing Pause.
+- **Pause routing after stock Save (`c245aca7`):** historical fork recovery. Upstream v0.9.8+ provides stock widget reentry and is preferred.
 - **GameInput fallback skips `native_input.dll` (`game_input_fallback`, #407):** `auto` (the default) does not call `GameInputCreate` or `GetCurrentReading` while JF Native Keyboard and Mouse is loaded, in both `vise_core.dll` and `vise-luau.asi`. `on` forces the fallback and `off` disables it. An invalid `vise.ini` value stays `auto`.
 - **D3D11 menu overlay stays above the game on Wine (#395):** the HWND fallback is owned by the live game window and reasserts topmost on show, focus, owner, and stale z-order. Native Windows still drops topmost when the game is not the foreground app.
 - **Menu profile keeps Criminal Profile Lock across a restart:** the lock, key, value, condition, and character are stored in `vise-menu-settings.json`. Settings next to a symlink install directory save, a cut-off file keeps the last complete section, and a case-different filename is picked up on load.
+## [0.9.9] - 2026-12-24
 
-- **Script watch: settled `require()` modules no longer resolved on every 250 ms poll (`plugins/luau/src/plugin.cpp`):** the module fingerprint cache keeps each module's resolved path and the size and write time one `GetFileAttributesExW` (`lstat` elsewhere) returns; a settled module whose attributes still match reuses its version, and a link, reparse point, missing file or any change takes the full resolve and read as before. A script with 64 modules spent 19-24 ms of the game thread on each poll (about 0.3 ms a module for the per-folder link checks on Windows), four times a second; measured 24.3 ms to 1.8 ms a poll in the offline host.
+Full release notes: [`docs/releases/v0.9.9.md`](docs/releases/v0.9.9.md).
+
+### Added
+
+- **Layered XML & Binary PSIN VFS Patching + Toggleable Presets (`plugins/vise-vfs/`, `scripts/lib/xml_patch.luau`, `tools/`):** adds layered `.vpatch.json` patching for plaintext XML and binary GTA VI `PSIN` blobs (both local `LSCH`/`LENM` and portable `PMAP`/`PSCH` transcoding with name tables), live toggleable `vise.xml_preset.v1` preset packs in the `VISE -> Extensions -> VFS` menu (`mods/.vise_presets.json`, radio-group exclusion, `examples/tuning-presets-demo/`), `[vfs] log_meta_paths = true` virtual path tracing, the Luau `xml_patch` builder, and offline `vpatch_check`, `psin_to_xml`, `rbf0_to_xml`, and `rpf9_meta_inspect` tooling.
+- **Native-Styled In-Game `VISE Settings` Pause Menu (`core/src/pause_plugins.cpp`, `core/src/core_dll.cpp`, #446):** adds a native GTA VI-styled Pause Menu settings page with smart controller button icons, atomic comment-preserving `vise.ini` persistence, and live toggles for `update_reminder` and `hide_cursor`.
+- **Cyrillic & CJK Unicode Decoding in `ui_kit` Atlas (`core/include/vise/kit_atlas.hpp`, `scripts/lib/ui_kit_font.luau`, `scripts/make-ui-kit-atlas.py`, #439):** decodes UTF-8 Cyrillic (`U+0400..U+04FF`) and CJK/Hangul ranges with binary-search glyph lookup and `--charset` atlas generation while keeping the default Latin script under the Luau watcher cap.
+- **Item Prices, Store Visibility & Mod Clothing Kit APIs (`#436`, `#453`):** adds [`VISE::_ITEM_COST_SET` and `VISE::_ITEM_COST_CLEAR`](docs/native-wardrobe-store.md#item-prices) for custom shop pricing that survives cost-table reloads, `VISE::_STORE_ITEM_SHOW` for per-store selection filtering, `VISE::_GAME_MEMORY` for free main-memory logging, and `VISE::_ITEM_OWN_KIT` for cross-character mod clothing kits.
+
+### Fixed
+
+- **Upstream `ViceHook.dll` Coexistence & 0.30.0 Export Audit (`core/`, `compat/vicehook/`):** when upstream `ViceHook.dll` loads first, VISE now validates its entry points and `getHookVersion`, verifies named and delay imports (rejecting ordinal imports), skips already-resident filenames, and delegates compatible ViceHook mods instead of skipping them. Documents exact `207/316` `0.30.0` SDK export coverage in [`compat/vicehook/README.md`](compat/vicehook/README.md).
+- **ViceHook Memory Textures & DX12 HUD Compositing (`compat/`, `core/`, #445):** renders ViceHook memory textures via a shared buffer directly on VISE's DX12 HUD (eliminating separate layered `ViceHookOverlay` windows and per-frame BGRA->RGBA conversion overhead), fixing Kerosene preview cards and improving frame rates with multiple ViceHook mods.
+- **DX12 Overlay Black Screen Under Kerosene & Frame Gen (`core/src/dx12_imgui_overlay.cpp`, #385):** latches only the swapchain's real direct command queue and guards against resetting an in-flight command list.
+- **`vise-menu.asi` Background/Detach Access Violation (`plugins/vise-menu/`, #455):** fixes the `+0x10790e` null-bucket read during DLL detach / scene changes by moving runtime state ownership into `Trainer` so it outlives static teardown.
+- **`MISC > Pause Game` Stuck Paused (`plugins/vise-menu/`, #456):** releases GTA VI `1.0.2.1` world pause timer request bytes directly with signature/protection checks so toggling off, closing the menu, resetting, or unloading resumes the game even while script ticks are halted.
+- **Ped & Object Spawn Stutters, Crashes & Entity Return (`core/src/ped_spawn.cpp`, `core/src/object_spawn.cpp`, #378, #435):** prevents spawn-path frame spikes, leaks, and crashes and improves entity return reliability.
+- **Contacts Event Bridge Fault Guard (`core/src/game_ui.cpp`):** validates readable address spans before dereferencing unmapped addresses (`0x99900`) in the phone Contacts bridge.
+- **Mod Clothing Memory Use, Buying, Preload & Store Menus (`core/src/native_items.cpp`, `core/src/native_store.cpp`, `core/src/native_counter.cpp`, #448, #453):** batches UI table copies to stop ~1 MB-per-item OOM growth, allows buying registered mod items without an unlock record (`0xB1362542`), registers preloaded items on save-load lookup (`#448`), restores counter store menus for uncategorized racks, and routes `_TEXT_SET` mod section names into store menu titles.
+- **Pause, Map Blips, Locales & Config Polish (`#442`, `#444`, `#447`, `#449`, `#450`):** eliminates Pause Menu flash returning to `VISE Plugins` (`#442`), raises locale JSON cap to 4 MiB with warnings (`#444`), keeps custom `map.row` blips listed while set as player destination (`#447`), preserves `#`/`;` inside quoted `vise.ini` values and keeps `[dev_bridge]` off on refused tokens (`#449`), and accepts `[dev_bridge]` and `[tracer]` in `vise-manage doctor` (`#450`).
+## [0.9.8] - 2026-12-23
+
+Full release notes: [`docs/releases/v0.9.8.md`](docs/releases/v0.9.8.md).
+
+### Added
+
+- **Native Left-Sidebar `VISE Plugins` Pause Submenu (`core/src/pause_plugins.cpp`, `core/src/offline_core.cpp`, `core/src/game_ui.cpp`):** bundles mod Pause Menu entries cleanly inside a single `VISE Plugins` entry matching GTA VI's native `GAME` left sidebar (`#20202C` column leaving the blurred game unobstructed, metallic white-to-grey highlight pill, `VISE <ver>` + `1 / N` footer, keyboard/gamepad/mouse navigation, and clean `Back` focus return) while keeping top-level entries such as `NativeQuit` (`Quit Game`) directly in the main Pause Menu.
+- **ViceHook `0.30.0` Compatibility & Bundled Kerosene `v0.14.5-alpha` (`compat/vicehook/`, `packaging/kerosene.json`):** adds full ViceHook `0.30.0` ABI support (including `animScene*` and `phoneReminders` exports), updates the offline bundled optional Kerosene payload to `v0.14.5-alpha`, and eliminates Kerosene input and frame-hitch conflicts.
+- **Live Phone Home Tile Badge API (`vise.gameui.phone.app_dot`, #429):** shows or clears the red notification dot on registered custom phone home tiles immediately when visible or on the next fill/page turn.
+- **Scripted GPS Route to Blip (`VISE::_START_GPS_ROUTE_TO_BLIP`, #424):** starts a scripted GPS route targeting a blip so GTA VI draws compass and world distance markers without disturbing the player's own waypoint ([`docs/gps-route.md`](docs/gps-route.md)).
+- **Thread-Safe `pause_close` GameUI API (`core/include/vise/game_ui.hpp`, `core/src/game_ui.cpp`, #440):** exposes `pause_close` via `UIAPPS::_CLOSE_ALL_UIAPPS` (`0x44F8570`) with fault isolation and availability tracking.
+
+### Fixed
+
+- **Native `Message_Incoming` SMS Bubbles & Direct Chatroom Open on Up Arrow (`core/src/game_ui.cpp`):** renders incoming SMS HUD notifications in GTA VI's native light `Message_Incoming` speech bubble, snapshots active SMS notifications on Home registration before launcher start, and opens the sender's native 3D Phone chatroom directly on `Up Arrow` with working reply pills and clean `Back` navigation to the Inbox.
+- **Added TTPF Texture Base-Mip Residency (`plugins/vise-textures/`, #392):** requests base-mip residency for newly registered TTPF textures so modded props keep sharp textures at distance instead of falling back to blank/black placeholders under VODKA and LarpMoreBetter.
+- **Pause Menu Focus Re-Arming & Surviving Row Re-Bind (`core/src/game_ui.cpp`, #422, #430):** re-arms live Pause focus on `restore_focus` / mouse clicks and re-binds surviving custom row widgets after submenu hide.
+- **VISE Menu Vehicle Auto-Clean & Async 1.0.2.1 Weapon Ammo Refills (`plugins/vise-menu/`):** fixes Vehicle Auto-Clean decal removal and async 1.0.2.1 weapon ammo refills (Give Ammo / Refill Ammo).
+- **Hook Thread Suspension, AppContainer Log Fallback & Attached Image Consistency (`core/`, `plugins/vise-vfs/`, `plugins/vise-menu/`, #433):** skips `ERROR_ACCESS_DENIED` threads during hook suspension (#433), falls back to a writable `vise.log` path under AppContainer sandboxes, and shares Core's matched game image handle across VFS and VISE Menu with bounded attach retries.
+- **Pause-Map Strip Classes, QoL Intro-Skip Sampling, GCC 13/14 Build & Tooling (`core/`, `tools/`, #419, #425, #428, #441):** resolves missing pause-map strip classes on first group open, insets title-screen sampling and requires blue bias in `qol_worker.cpp` (#441), avoids a GCC 13/14 ICE when resetting `SmsThread` (#419), fixes Clang `-Werror` unused declaration warnings, reports unquoted native hashes in tooling (#425), and documents NPC outfit readback (#428).
+
+## [0.9.7] - 2026-12-22
+
+Full release notes: [`docs/releases/v0.9.7.md`](docs/releases/v0.9.7.md).
+
+### Added
+
+- **Native GTA VI Bottom-Right Phone Notifications, `[↑]` Incoming Calls, Handset Tasks & Soundbank Cues (`core/src/game_ui.cpp`, `core/src/phone_comms.cpp`, `scripts/lib/phone_comms.luau`):** routes SMS notifications and incoming calls through GTA VI's real bottom-right `CondensedMessage` notification feed (`UiNotificationsDataProvider._simpleNotificationDataList` with contact avatar, unread dot, blue SMS / green call badge, and `ContextualPrompts` `[↑]` keycap via HUD attribute `68`), plays native `Phone_SoundSet_Default` audio (`notification`, `phone_default_ring`, `hang_up`), defers 3D handset raise (`MOBILE::_CREATE_MOBILE_PHONE_FOR_PED` state `7`) until the player presses `Up`/`D-Pad Up` to answer (suppressing stock phone open while ringing; `Backspace`/`Down`/`B` declines or hangs up), emits native 3D Phone `Response` chips (`0x5946FA20`), and stages Messenger thread rebuilds cleanly before clearing the view.
+- **Korean (`ko-KR`) Menu Translation & Hangul Font Support (`plugins/vise-menu/`, `README.ko.md`, #405):** adds 4,377+ Korean (`한국어`) VISE Menu entries, Direct3D 11 & 12 Hangul glyph support, installer/bundle packaging updates, and a Korean README.
+- **BuckMe Bank Debit Native (`VISE::_BANK_DEBIT`) & WardrobeShop Bank Charging (`core/`, `scripts/lib/wardrobe_shop.luau`, #396, #403):** exposes `VISE::_BANK_DEBIT` and wires `WardrobeShop` purchases through BuckMe with full debit checks.
+- **Batched FK Pose Overrides (`vise.anim.pose.set_many`, #401):** resolves the ped handle once and publishes one pose snapshot across an entire bone batch instead of per-bone calls.
+- **DevBridge Menu Action Queue (`POST /v1/menu/action` / `vise_menu_dev_action`, #390):** wires `MenuDevActionQueue` through the loopback DevBridge and MCP tooling.
+- **GameUI Phone & Text Hook Opt-Out Switches (`game_ui_phone`, `game_ui_text`, #410):** adds `[vise]` booleans in `vise.ini` (both default `true`) so VISE can skip its phone or text lookup hook groups when coexisting with other mods hooking the same functions.
+- **1.0.2.1 Randomizer Model Swaps RE Report (`docs/re-deep/`, #394):** documents in-game verified 1.0.2.1 model swap findings.
+
+### Changed
+
+- **Text Label Override Default & Exhaustion Logging (#412, #413):** raises default `text_label_max_overrides` from `256` to `1024`, and logs one clear warning per run when an existing label hits the override pool or word store cap.
+- **ViceHook Console Keybind (`~`) Disabled (`compat/vicehook/`):** permanently suppresses ViceHook's built-in `~` console so it never conflicts with VISE Console.
+- **GPS Route Compass Distance Documentation (#411):** documents that `VISE::_START_GPS_ROUTE` does not register a player destination for Compass HUD distance and points to `MAP::_PLAYER_ADD_ROUTE_TO_BLIP` / `GameUI.map.destination.set_blip`.
+
+### Fixed
+
+- **DX12 Overlay HDR Color Conversion (`core/src/overlay_hdr.cpp`, `core/src/dx12_imgui_overlay.cpp`, #404):** detects HDR10 PQ (`R10G10B10A2` + `G2084_P2020`) and scRGB (`R16G16B16A16_FLOAT` + `G10_P709`) swapchains, renders ImGui to an SDR target, and composites in linear light with Rec.709->Rec.2020 + ST.2084 PQ or scRGB paper-white scaling (default `200` nits; `VISE_OVERLAY_HDR_NITS` / `VISE_OVERLAY_HDR=off`) while leaving SDR untouched.
+- **GameUI Settings Rows Fixed (`core/src/game_ui.cpp`, #389):** builds custom Settings sections before native sort/visibility so all rows stay reachable in both directions, applies caller-provided section/row labels after initialization, and binds each switch to isolated mod-owned storage so Select never toggles High Contrast Shaders.
+- **Runtime `prompt_stack_snapshot()` Observer Wired (`core/src/game_ui.cpp`, #397):** reads the active filtered prompt-manager list directly on the game thread with fault isolation and linked-row eviction priority so `prompt_stack_snapshot()` works live on 1.0.2.1.
+- **Windows Defender False Positive Hardening (`plugins/luau/`, `core/`, #414):** removes `ReadProcessMemory` from `vise-luau.asi` guarded reads and embeds clean `VS_VERSION_INFO` resources in all shipping Windows DLLs and ASI plugins.
+- **Custom Clothing, Wardrobe Equip & Gun Shop Catalog Fixes (`core/`, `scripts/lib/wardrobe_shop.luau`):** fixes 1.0.2.1 GUID word order and live outfit streaming in `WardrobeShop.equip_item`, preserves template kits & cloned UI identity (`+0x08`), filters store racks by category, fixes the 1.0.2.1 gun-shop collection pool RVA/ABI, and hooks shop price display (`0x01906B90`).
+- **VFS VODKA Attachment & Loose `.zdr` External Textures (`plugins/vise-vfs/`, #409):** enumerates loaded modules and verifies executable `.text` before `VirtualQuery` walks so `vise-vfs` attaches reliably under VODKA, and preserves stock RPF external texture dependencies on loose `.zdr` drawable overrides.
+- **Anim Pose 16-Byte Ped Handles & Missing Bone Diagnostics (#398, #399, #400, #402):** resolves full 16-byte script ped handles, resolves bone names properly, reports missing bones clearly, and aligns docs for text label max length and `ENTITY::DELETE_ENTITY`.
+- **Pause Entry Router Re-Arming & Save Blob New Game Reset (`core/`, #406, #408):** captures the top-level pause router from sibling rows and re-arms after submenus or mouse clicks (#408), and drops loaded save blobs cleanly when starting a New Game (`vise.gameui.save_reset()` / `vise.save.new_game`, #406).
+- **Controller & Input Fixes (`core/`, `plugins/luau/`, `plugins/vise-menu/`, #393, #407, #415):** adds `game_input_fallback` (`auto`/`on`/`off`) auto-skipping `native_input.dll` (#407), locks GameInput to the first pad with normalized stick dead zones (#393), and removes the hardcoded `LB + D-Pad Right` menu toggle override so the user's configured controller combo is strictly respected (#415).
+- **D3D11 Wine Overlay Z-Order & Criminal Profile Lock Persistence (`plugins/vise-menu/`, #395):** keeps the D3D11 menu overlay above the game on Wine/Proton via owner HWND + topmost reassertion, and persists Criminal Profile Lock and Wine/Linux settings across restarts (including symlink install dirs, truncated files, and case-insensitive filenames).
+- **Script Watch Settled Module Polling (`plugins/luau/src/plugin.cpp`):** caches resolved paths + `GetFileAttributesExW` (`lstat`) size/mtime on settled `require()` modules, cutting 64-module poll cost from 24.3 ms to 1.8 ms.
 
 ## [0.9.5] - 2026-12-21
 

@@ -393,6 +393,46 @@ bool test_reject_path_traversal_and_absolute_paths()
     return true;
 }
 
+bool test_quoted_values_keep_comment_characters()
+{
+    const auto token = [](std::string_view line) {
+        const auto result = parse_core_config("[dev_bridge]\n" + std::string(line) + "\n");
+        return result.ok ? result.config.dev_bridge_token : std::string("<error>");
+    };
+    CHECK(token("token = \"ab#cd;ef\"") == "ab#cd;ef");
+    CHECK(token("token = \"ab#cd\"  # trailing \"comment\"") == "ab#cd");
+    CHECK(token("token=\"#\";comment") == "#");
+    CHECK(token("token = \"\" # empty") == "");
+    CHECK(token("token = \"a \"b\" #c\"") == "a \"b");
+    CHECK(token("token = plain # comment") == "plain");
+    CHECK(token("token = \"open # comment") == "\"open");
+    CHECK(token("# token = \"commented#out\"") == "");
+    return true;
+}
+
+bool test_refused_token_keeps_the_bridge_off()
+{
+    for (const std::string& token : {std::string("\"a#\x01\""), "\"#" + std::string(600, 'a') + "\""}) {
+        auto result = parse_core_config("[dev_bridge]\nenabled = true\ntoken = " + token + "\n");
+        CHECK(!result.ok);
+        vise::core::apply_dev_bridge_env_overrides(result.config);
+        CHECK(!result.config.dev_bridge_enabled);
+    }
+    auto open = parse_core_config("[dev_bridge]\nenabled = true\ntoken = \"\"\n");
+    vise::core::apply_dev_bridge_env_overrides(open.config);
+    CHECK(open.config.dev_bridge_enabled);
+    return true;
+}
+
+bool test_tracer_section_is_left_to_core_dll()
+{
+    const auto result = parse_core_config("[vise]\ntick_hz = 120\n[tracer]\nenabled = true\ntick_hz = 1\n");
+    CHECK(result.ok);
+    CHECK(result.config.tick_hz == 120u);
+    CHECK(!parse_core_config("[Tracer]\n").ok);
+    return true;
+}
+
 bool test_bad_lines_keep_the_other_settings()
 {
     const auto result = parse_core_config(
@@ -571,6 +611,37 @@ bool test_game_input_fallback_config()
 
 } // namespace
 
+bool test_game_ui_hook_group_switches()
+{
+    const auto def = parse_core_config("");
+    CHECK(def.ok);
+    CHECK(def.config.game_ui_phone);
+    CHECK(def.config.game_ui_text);
+
+    const auto off = parse_core_config("[vise]\ngame_ui_phone = false\ngame_ui_text = 0\n");
+    CHECK(off.ok);
+    CHECK(!off.config.game_ui_phone);
+    CHECK(!off.config.game_ui_text);
+
+    const auto phone_only = parse_core_config("game_ui_phone = 0\n");
+    CHECK(phone_only.ok);
+    CHECK(!phone_only.config.game_ui_phone);
+    CHECK(phone_only.config.game_ui_text);
+
+    const auto text_only = parse_core_config("game_ui_text = false\n");
+    CHECK(text_only.ok);
+    CHECK(text_only.config.game_ui_phone);
+    CHECK(!text_only.config.game_ui_text);
+
+    const auto bad = parse_core_config("game_ui_phone = maybe\ngame_ui_text = nope\n");
+    CHECK(!bad.ok);
+    CHECK(bad.config.game_ui_phone);
+    CHECK(bad.config.game_ui_text);
+    CHECK(bad.error.find("game_ui_phone") != std::string::npos);
+    CHECK(bad.error.find("game_ui_text") != std::string::npos);
+    return true;
+}
+
 int main()
 {
     if (!test_missing_file_returns_defaults())
@@ -587,6 +658,12 @@ int main()
         return 1;
     if (!test_reject_path_traversal_and_absolute_paths())
         return 1;
+    if (!test_quoted_values_keep_comment_characters())
+        return 1;
+    if (!test_refused_token_keeps_the_bridge_off())
+        return 1;
+    if (!test_tracer_section_is_left_to_core_dll())
+        return 1;
     if (!test_bad_lines_keep_the_other_settings())
         return 1;
     if (!test_reject_syntax_and_unknown_entries())
@@ -598,6 +675,8 @@ int main()
     if (!test_qol_opt_in_defaults_and_overrides())
         return 1;
     if (!test_game_input_fallback_config())
+        return 1;
+    if (!test_game_ui_hook_group_switches())
         return 1;
 
     std::puts("VISE core config tests passed");

@@ -288,9 +288,10 @@ typedef struct vise_pause_command_v1 {
 } vise_pause_command_v1;
 
 /* Invoked when the player selects (Accept / A) this custom pause menu entry.
- * Return non-zero if the plugin handled the selection. The joined fork always
- * consumes explicitly ordered native entries, including a zero return; default
- * entries pass a zero return through to the game, matching upstream VISE. */
+ * Return non-zero if the plugin handled the selection (suppressing VISE's
+ * default page and the game's cloned Settings action), or 0 to pass through
+ * to VISE and the game for a top-level row. Bundled selections have no
+ * underlying game action. */
 typedef int32_t (VISE_CALL *vise_pause_select_fn)(
     void *user,
     vise_handle_t entry);
@@ -315,9 +316,14 @@ typedef enum vise_pause_icon_kind {
     VISE_PAUSE_ICON_KEY = 3      /* NOT_SUPPORTED: reserved texture key. */
 } vise_pause_icon_kind_t;
 
+typedef enum vise_pause_entry_flags {
+    VISE_PAUSE_ENTRY_FLAG_NONE = 0u,      /* Default: listed in VISE Plugins */
+    VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL = 1u << 0u /* Place directly at top level of Pause Menu */
+} vise_pause_entry_flags_t;
+
 typedef struct vise_pause_entry_desc_v1 {
     uint32_t size;                    /* sizeof, or the ABI 1.5 prefix size */
-    uint32_t flags;                   /* 0 in ABI 1.5; fork extensions below */
+    uint32_t flags;                   /* vise_pause_entry_flags_t (0 = default/bundled) */
     vise_str_view_t label;            /* 1..255 UTF-8 bytes, no control characters */
     vise_pause_select_fn on_select;   /* Required: selection callback */
     vise_pause_command_fn on_command; /* Optional: command handler while page active */
@@ -330,6 +336,8 @@ typedef struct vise_pause_entry_desc_v1 {
 
 /* Fork extension: optional native row ordering via "pause_menu_order".
  * The legacy icon flag is accepted only as a shim to upstream stock icons. */
+/* Bit 0 is also upstream TOP_LEVEL. Ordering is recognized only in an extended
+ * descriptor (56 bytes legacy, or at least sizeof(vise_pause_entry_ordered_desc_v1)). */
 enum { VISE_PAUSE_ENTRY_ORDERED = 1u, VISE_PAUSE_ENTRY_ICON = 2u };
 #define VISE_PAUSE_ENTRY_LEGACY_ORDER_OFFSET 48u
 #define VISE_PAUSE_ENTRY_LEGACY_ICON_OFFSET 56u
@@ -581,7 +589,7 @@ typedef struct vise_host_api_v1 {
         int32_t active);
 
     /* Close this entry's custom settings page and return focus to this same
-     * pause menu entry without unpausing the game. Safe to call from
+     * entry in VISE Plugins or its top-level row without unpausing. Call from
      * on_command (return non-zero to consume Back/B) or from a script tick. */
     vise_status_t (VISE_CALL *return_to_pause_entry)(
         void *ctx,

@@ -247,6 +247,14 @@ void repair_vehicle_full(const natives::Invoker& inv, vise::NativeHandle veh) no
     inv.call<void>(natives::hash::SET_VEHICLE_PETROL_TANK_HEALTH, veh, 1.0f);
 }
 
+void clean_vehicle(const natives::Invoker& inv, vise::NativeHandle veh) noexcept {
+    // 04AA4B50 already zeroes exterior, interior and mud. Graphics has separate
+    // washable intensity and removal flags, with different filters for each.
+    inv.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
+    inv.call<void>(natives::hash::WASH_DECALS_FROM_VEHICLE, veh, 1.0f);
+    inv.call<void>(natives::hash::REMOVE_DECALS_FROM_VEHICLE, veh);
+}
+
 // Binary-verified 1.0.2.1 vehicle god-mode flag set:
 // _SHIELD_VEHICLE_PROOFS uses an inverted BOOL (false sets GlobalECS_G17+0x10 bit 13).
 void apply_vehicle_godmode_flags(const natives::Invoker& inv, vise::NativeHandle veh, bool enabled) noexcept {
@@ -544,7 +552,107 @@ std::string format_engine_rpm(float rpm) {
     return buf;
 }
 
+uint32_t current_weapon_key(const natives::Invoker& inv, vise::NativeHandle ped) noexcept {
+    uint32_t key = 0;
+    return inv.call<bool>(natives::hash::GET_CURRENT_PED_WEAPON, ped, &key, 0, false) ? key : 0u;
+}
+
+struct AmmoRefill {
+    alignas(16) vise::NativeHandle guid{};
+    uint32_t key;
+    uint32_t type = 0;
+    int32_t capacity = 0;
+    uint16_t ticks_left = 30;
+    bool report = false;
+    bool clip_requested = false;
+
+    bool has_guid() const noexcept { return guid.lo != 0 && guid.hi != 0; }
+};
+
+struct AmmoRefills {
+    vise::NativeHandle ped{};
+    std::vector<AmmoRefill> pending;
+    int confirmed = 0;
+    bool report_all = false;
+
+    void request(vise::NativeHandle owner, uint32_t key, bool report = false) {
+        if (owner != ped) {
+            *this = {};
+            ped = owner;
+        }
+        for (auto& job : pending) {
+            if (job.key == key) {
+                job.report |= report;
+                return;
+            }
+        }
+        pending.push_back(AmmoRefill{.key = key, .report = report});
+    }
+
+    bool fill(const natives::Invoker& inv, AmmoRefill& job, uint32_t current, int32_t inventory) {
+        using namespace natives::hash;
+        if (!job.has_guid() && current == job.key &&
+            !inv.call<bool>(GET_CURRENT_PED_WEAPON_GUID, ped, &job.guid)) {
+            job.guid = {};
+        }
+        if (!job.has_guid() && inventory != -1) {
+            // 03EA81B0 accepts a null parent. 02EB74AB skips the slot filter
+            // for this sentinel. The similarly named FIND handler searches transactions.
+            constexpr uint32_t any_slot = 0xA1212100u;
+            if (!inv.call<bool>(INVENTORY_GUID_FROM_ITEM, inventory, uint64_t{0}, job.key, any_slot, &job.guid)) {
+                job.guid = {};
+            }
+        }
+
+        if (job.capacity == 0) {
+            // 0213CFC3 selects the item's ammo index. The hash-only lookup can
+            // instead return the first definition (05A8C96D).
+            if (job.has_guid()) job.type = inv.call<uint32_t>(GET_CURRENT_AMMO_TYPE_FROM_GUID, ped, &job.guid);
+            if (!job.type) job.type = inv.call<uint32_t>(GET_PED_AMMO_TYPE_FROM_WEAPON, ped, job.key);
+            if (!job.type) job.type = inv.call<uint32_t>(GET_DEFAULT_AMMO_TYPE_FOR_WEAPON, job.key);
+            if (!job.type) {
+                job.ticks_left = 1; // Melee and other weapons without ammo.
+                return false;
+            }
+
+            int32_t limit = 0;
+            if (!inv.call<bool>(GET_MAX_AMMO_BY_TYPE, ped, &limit, job.type) || limit <= 0) {
+                if (!inv.call<bool>(GET_MAX_AMMO, ped, &limit, job.key) || limit <= 0) return false;
+            }
+            // Positive deltas submit an inventory transaction (01DE49A3).
+            // Weapons sharing a type must not submit the same missing rounds twice.
+            const bool requested = std::any_of(pending.begin(), pending.end(), [&](const AmmoRefill& other) {
+                return other.type == job.type && other.capacity > 0;
+            });
+            job.capacity = limit;
+            if (!requested && inv.call<int32_t>(GET_PED_AMMO_BY_TYPE, ped, job.type) < limit) {
+                constexpr uint32_t acquire_reason = 0xE5191663u; // 033C6589, acquisition request +0x70
+                inv.call<void>(SET_PED_AMMO_BY_TYPE, ped, job.type, limit, acquire_reason);
+            }
+        }
+        if (inv.call<int32_t>(GET_PED_AMMO_BY_TYPE, ped, job.type) < job.capacity) return false;
+        int32_t clip = job.has_guid() && inventory != -1
+            ? inv.call<int32_t>(GET_MAX_AMMO_IN_CLIP_BY_GUID, inventory, &job.guid) : 0;
+        if (clip <= 0) clip = inv.call<int32_t>(GET_MAX_AMMO_IN_CLIP, ped, job.key);
+        if (clip <= 0 || !job.has_guid()) return false;
+        clip = std::min(clip, job.capacity);
+        int32_t loaded = 0;
+        const auto full = [&] {
+            return inv.call<bool>(GET_AMMO_IN_CLIP_BY_INVENTORY_UID, ped, &loaded, &job.guid) && loaded >= clip;
+        };
+        // 04AA414F can clamp even a successful write down to zero.
+        if (full()) return true;
+        if (job.clip_requested) return false;
+        job.clip_requested = inv.call<bool>(SET_AMMO_IN_CLIP, ped, &job.guid, clip);
+        return job.clip_requested && full();
+    }
+};
+
+} // namespace
+
 struct TrainerRuntimeExt {
+    AmmoRefills ammo;
+
     vise::NativeHandle noclip_entity{};
     vise::NativeHandle invisible_ped{};
     vise::NativeHandle invisible_veh{};
@@ -659,30 +767,7 @@ struct TrainerRuntimeExt {
     }
 };
 
-std::mutex g_trainer_ext_mutex;
-std::unordered_map<const Trainer*, std::unique_ptr<TrainerRuntimeExt>> g_trainer_exts;
-
-TrainerRuntimeExt& runtime_ext(const Trainer* self) {
-    std::lock_guard<std::mutex> lk(g_trainer_ext_mutex);
-    auto& slot = g_trainer_exts[self];
-    if (!slot) {
-        slot = std::make_unique<TrainerRuntimeExt>();
-    }
-    return *slot;
-}
-
-void reset_runtime_ext(const Trainer* self) {
-    std::lock_guard<std::mutex> lk(g_trainer_ext_mutex);
-    auto it = g_trainer_exts.find(self);
-    if (it != g_trainer_exts.end() && it->second) {
-        it->second->clear_all();
-    }
-}
-
-void erase_runtime_ext(const Trainer* self) {
-    std::lock_guard<std::mutex> lk(g_trainer_ext_mutex);
-    g_trainer_exts.erase(self);
-}
+namespace {
 
 // Binary-verified 1.0.2.1 ENTITY::IS_ENTITY_DEAD (2 -> 1: Entity -> bool).
 constexpr uint64_t kHashIsEntityDead = 0x18AFB44582A4E077ULL;
@@ -997,14 +1082,13 @@ bool parse_menu_suffix_index(std::string_view menu_id, std::string_view prefix, 
 
 } // namespace
 
-Trainer::Trainer() {
+Trainer::Trainer() : runtime_ext_(std::make_unique<TrainerRuntimeExt>()) {
     probe_menu_toggle_kerosene_asi();
 }
 
 Trainer::~Trainer() {
     freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
-    erase_runtime_ext(this);
 }
 
 void Trainer::attach_host(const vise_host_api_v1* host) {
@@ -1044,7 +1128,7 @@ void Trainer::attach_host(const vise_host_api_v1* host) {
     paint_catalog_vehicle_ = {};
     next_paint_catalog_scan_ = 0.0;
     next_vehicle_paint_scan_ = 0.0;
-    reset_runtime_ext(this);
+    runtime_ext_->clear_all();
     load_favorites();
     load_saved_locations();
     load_loadouts();
@@ -1054,6 +1138,7 @@ void Trainer::attach_host(const vise_host_api_v1* host) {
 
 void Trainer::detach_host() {
     shutting_down_.store(true, std::memory_order_release);
+    resume_game();
     release_pause_quit_entry();
     unsubscribe_custom_anim_events();
     {
@@ -1134,7 +1219,7 @@ void Trainer::detach_host() {
     prev_hk_waypoint_down_ = false;
     prev_hk_heal_down_ = false;
     prev_hk_firstperson_down_ = false;
-    reset_runtime_ext(this);
+    runtime_ext_->clear_all();
     scarlett::clear_host_target_image();
     inv_.bind(nullptr);
     host_ = nullptr;
@@ -1599,7 +1684,7 @@ void Trainer::on_script_tick(double dt_seconds) {
 }
 
 void Trainer::stop_noclip_unconditionally(vise::NativeHandle target, vise::NativeHandle ped) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     if (!inv_.ready()) {
         ext.noclip_entity = {};
         noclip_target_ = {};
@@ -1679,7 +1764,7 @@ void Trainer::stop_noclip_unconditionally(vise::NativeHandle target, vise::Nativ
 }
 
 void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     bool noclip_enabled = false;
     float noclip_speed = 35.0f;
     bool freecam_enabled = false;
@@ -2891,7 +2976,7 @@ void Trainer::apply_population_tick(double dt) {
 }
 
 void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     SelfState st{};
     bool freecam = false;
     {
@@ -3606,7 +3691,7 @@ void Trainer::apply_animal_controls_tick(vise::NativeHandle ped, bool in_vehicle
 }
 
 void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     WantedState wst{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
@@ -4520,7 +4605,7 @@ bool Trainer::apply_paint_preset(vise::NativeHandle vehicle, const scarlett::Veh
 void Trainer::set_hazard_lights(bool on) {
     { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.hazards = on; }
     enqueue([this, on]() {
-        auto& ext = runtime_ext(this);
+        auto& ext = *runtime_ext_;
         const auto veh = get_player_vehicle(get_player_ped());
         // Switching on in another vehicle, or switching off, hands the old vehicle's indicators back.
         const vise::NativeHandle old_veh = ext.hazards_veh;
@@ -4543,7 +4628,7 @@ void Trainer::set_hazard_lights(bool on) {
 }
 
 void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     const auto veh = get_player_vehicle(ped);
     select_garage_handling(veh);
     VehicleState vst{};
@@ -4787,10 +4872,8 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         inv_.call<void>(natives::hash::SET_VEHICLE_TYRES_CAN_BURST, veh, false);
     }
 
-    // Auto-clean (exterior + interior)
     if (vst.auto_clean) {
-        inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, veh, 0.0f);
-        inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
+        clean_vehicle(inv_, veh);
     }
 
     // Auto-flip upright (binary-verified 5-cell SET_VEHICLE_ON_GROUND_PROPERLY: veh, false, 0, false)
@@ -5118,11 +5201,32 @@ bool Trainer::raycast_from_camera_ex(vise::NativeHandle ignore_ent, float max_di
 }
 
 void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     WeaponState wst{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         wst = weapon_;
+    }
+
+    auto& ammo = ext.ammo;
+    if (!ammo.pending.empty()) {
+        const auto current = current_weapon_key(inv_, ped);
+        const auto inventory = inv_.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
+        for (auto& job : ammo.pending) {
+            const bool active = ammo.ped == ped && job.key != 0;
+            const bool filled = active && ammo.fill(inv_, job, current, inventory);
+            if (active && !filled && --job.ticks_left > 0) continue;
+            job.ticks_left = 0;
+            if (job.report) notify(filled ? "Current weapon ammo refilled" : "Weapon refill not confirmed");
+            if (filled && ammo.report_all) ++ammo.confirmed;
+        }
+        std::erase_if(ammo.pending, [](const AmmoRefill& job) { return job.ticks_left == 0; });
+        if (ammo.pending.empty() && ammo.report_all) {
+            notify(ammo.confirmed ? "Refilled ammo for " + std::to_string(ammo.confirmed) +
+                                     (ammo.confirmed == 1 ? " weapon" : " weapons")
+                                  : "No weapon refill confirmed");
+            ammo = {};
+        }
     }
 
     // Infinite Ammo (all weapons) -> WEAPON::_SET_PED_INFINITE_AMMO_ALL
@@ -5834,7 +5938,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
     if (pending_spawn_.phase == SpawnPhase::Idle) {
         return;
     }
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     if (std::isfinite(dt) && dt > 0.0) pending_spawn_.elapsed_sec += dt;
     const double elapsed = pending_spawn_.elapsed_sec;
     auto& timing = pending_spawn_.timing;
@@ -6020,10 +6124,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, found, static_cast<int32_t>(6));
             inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, found, static_cast<int32_t>(7));
             inv_.call<void>(natives::hash::RESET_VEHICLE_WHEELS, found, true);
-            inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, found, 0.0f);
-            inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, found, 0.0f);
-            inv_.call<void>(natives::hash::SET_MUD_LEVEL_FOR_VEHICLE, found, 0.0f);
-            inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, found);
+            clean_vehicle(inv_, found);
             inv_.call<void>(natives::hash::SET_VEHICLE_TYRES_CAN_BURST, found, false);
             refill_vehicle_nitrous_and_fuel(inv_, found);
         }
@@ -6040,8 +6141,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
                 inv_.call<void>(natives::hash::SET_VEHICLE_TYRES_CAN_BURST, found, false);
             }
             if (pr.clean) {
-                inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, found, 0.0f);
-                inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, found);
+                clean_vehicle(inv_, found);
             }
             apply_vehicle_headlights_mode(inv_, found, pr.lights_mode);
             if (pr.top_speed_mult > 1.01f) {
@@ -6167,7 +6267,7 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
     if (owned) {
         inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                         ped, weapon_key, true, static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-        inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
+        runtime_ext_->ammo.request(ped, weapon_key);
         notify((weapon_key == kCoilShocker ? "Equip requested for " : "Equipped ") + display_name);
         return;
     }
@@ -6330,20 +6430,10 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
                        inv_.call<bool>(natives::hash::IS_PED_CARRYING_WEAPON,
                                        ped, pending_weapon_.weapon_key);
     if (owned) {
-        const uint32_t ammo_type = inv_.call<uint32_t>(
-            natives::hash::GET_PED_AMMO_TYPE_FROM_WEAPON, ped, pending_weapon_.weapon_key);
-        if (ammo_type != 0u) {
-            int32_t max_ammo = 0;
-            (void)inv_.call<bool>(natives::hash::GET_MAX_AMMO, ped, &max_ammo, pending_weapon_.weapon_key);
-            if (max_ammo <= 0) {
-                max_ammo = 9999;
-            }
-            inv_.call<void>(natives::hash::SET_PED_AMMO_BY_TYPE, ped, ammo_type, max_ammo, static_cast<uint32_t>(0));
-        }
         inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                         ped, pending_weapon_.weapon_key, true,
                         static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-        inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
+        runtime_ext_->ammo.request(ped, pending_weapon_.weapon_key);
         const std::string name = pending_weapon_.display_name;
         const bool quiet = pending_weapon_.quiet_toast;
         if (!release_pending_weapon()) {
@@ -6571,20 +6661,10 @@ void Trainer::advance_weapon_kit_queue(vise::NativeHandle ped) {
         const bool owned = inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON,
                                            ped, item.weapon_key, static_cast<int32_t>(0), false);
         if (owned) {
-            const uint32_t ammo_type = inv_.call<uint32_t>(
-                natives::hash::GET_PED_AMMO_TYPE_FROM_WEAPON, ped, item.weapon_key);
-            if (ammo_type != 0u) {
-                int32_t max_ammo = 0;
-                (void)inv_.call<bool>(natives::hash::GET_MAX_AMMO, ped, &max_ammo, item.weapon_key);
-                if (max_ammo <= 0) {
-                    max_ammo = 9999;
-                }
-                inv_.call<void>(natives::hash::SET_PED_AMMO_BY_TYPE, ped, ammo_type, max_ammo, static_cast<uint32_t>(0));
-            }
             inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                             ped, item.weapon_key, true,
                             static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-            inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
+            runtime_ext_->ammo.request(ped, item.weapon_key);
             ++pending_kit_granted_;
             continue;
         }
@@ -6653,37 +6733,17 @@ void Trainer::refill_all_weapon_ammo(vise::NativeHandle ped) {
         return;
     }
 
-    uint32_t orig_weapon = 0u;
-    const bool had_current = inv_.call<bool>(natives::hash::GET_CURRENT_PED_WEAPON,
-                                             ped, &orig_weapon, static_cast<int32_t>(0), false);
-    inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
-
-    int refilled_count = 0;
+    const auto current = current_weapon_key(inv_, ped);
+    auto& ammo = runtime_ext_->ammo;
+    ammo.request(ped, current);
+    ammo.report_all = true;
+    ammo.confirmed = 0;
     for (const auto& entry : kWeaponCatalog) {
-        if (entry.default_ammo <= 1u) {
-            continue;
+        if (entry.default_ammo <= 1u || entry.key == current) continue;
+        if (inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON, ped, entry.key, 0, false) ||
+            inv_.call<bool>(natives::hash::IS_PED_CARRYING_WEAPON, ped, entry.key)) {
+            ammo.request(ped, entry.key);
         }
-        if (inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON,
-                            ped, entry.key, static_cast<int32_t>(0), false)) {
-            inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
-                            ped, entry.key, true,
-                            static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-            inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
-            ++refilled_count;
-        }
-    }
-
-    if (had_current && orig_weapon != 0u) {
-        inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
-                        ped, orig_weapon, true,
-                        static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-        inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
-    }
-
-    if (refilled_count > 0) {
-        notify("Refilled ammo for " + std::to_string(refilled_count) + " weapons");
-    } else {
-        notify("All carried weapon ammo refilled");
     }
 }
 
@@ -8115,7 +8175,7 @@ void Trainer::trigger_quick_heal_and_repair() {
         const auto veh = get_player_vehicle(ped);
         if (veh.valid()) {
             repair_vehicle_full(inv_, veh);
-            runtime_ext(this).handling_tracker.clear_vehicle(veh);
+            runtime_ext_->handling_tracker.clear_vehicle(veh);
             notify("Healed, Armor refilled & Vehicle repaired");
         } else {
             notify("Health & 6-Zone Armor refilled");
@@ -8742,8 +8802,24 @@ void Trainer::poll_quick_hotkeys() {
 }
 
 void Trainer::set_menu_input_state(bool menu_open, bool search_active) noexcept {
-    menu_open_.store(menu_open, std::memory_order_release);
+    const bool was_open = menu_open_.exchange(menu_open, std::memory_order_acq_rel);
     menu_search_active_.store(search_active, std::memory_order_release);
+    // A bound row can pause with the menu already closed. Only an actual
+    // close releases it. Retry a transient write failure on overlay frames.
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    if ((was_open && !menu_open) || game_pause_.resume_pending()) {
+        (void)game_pause_.set(false);
+    }
+}
+
+bool Trainer::game_paused() const noexcept {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return game_pause_.active();
+}
+
+void Trainer::resume_game() noexcept {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    (void)game_pause_.set(false);
 }
 
 void Trainer::set_open_menu_page(std::string_view page_id) {
@@ -9068,6 +9144,7 @@ std::vector<RecentVehicleEntry> Trainer::recent_vehicle_spawns() const {
 
 void Trainer::shutdown_restore() {
     shutting_down_.store(true, std::memory_order_release);
+    resume_game();
     unsubscribe_custom_anim_events();
     park_live_async_tasks();
     if (inv_.ready()) {
@@ -9096,7 +9173,7 @@ void Trainer::shutdown_restore() {
     shutdown_training_levels();
     shutdown_sandbox_toys();
 
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
 
     if (!inv_.ready()) {
         restore_world_chaos();
@@ -9169,7 +9246,6 @@ void Trainer::shutdown_restore() {
             vehicle_.god_mode = false;
             carry_.active = false;
             carry_.is_vehicle = false;
-            misc_.game_paused = false;
             fx_.night_vision = false;
             fx_.thermal_vision = false;
             fx_.suspend_postfx = false;
@@ -9691,7 +9767,6 @@ void Trainer::shutdown_restore() {
     if (was_reveal_map) {
         inv_.call<void>(natives::hash::SET_MINIMAP_HIDE_FOW, false);
     }
-    inv_.call<void>(natives::hash::SET_GAME_PAUSED, false);
     inv_.call<void>(natives::hash::SET_HUD_ENABLED, true);
     inv_.call<void>(natives::hash::SET_SHOW_MINIMAP_OVERRIDE, true);
     {
@@ -9704,7 +9779,6 @@ void Trainer::shutdown_restore() {
         camera_.first_person = false;
         misc_.hide_hud = false;
         misc_.hide_minimap = false;
-        misc_.game_paused = false;
         world_.wetness_override = 0.0f;
         world_.wind_speed = 0.0f;
         world_.freeze_time = false;
@@ -9975,7 +10049,11 @@ MenuSettings Trainer::load_settings() {
             std::to_string(profile.bookmarks.size()) + " bookmark(s)");
     }
 
-    (void)global_menu_i18n().set_language(clean_ui.language);
+    auto& i18n = global_menu_i18n();
+    for (const auto& warning : i18n.take_load_warnings()) {
+        log(VISE_LOG_WARN, warning);
+    }
+    (void)i18n.set_language(clean_ui.language);
 
     std::function<void(const MenuSettings&)> sink;
     {
@@ -10006,6 +10084,7 @@ bool Trainer::save_settings(const MenuSettings& settings) {
 }
 
 void Trainer::reset_settings_to_defaults() {
+    resume_game();
     const MenuSettings defaults{};
     const TrainerPreferences default_prefs{};
     {
@@ -11280,7 +11359,7 @@ MenuPage Trainer::build_self_page() {
                 vehicle_.no_gravity = false;
             }
             enqueue([this]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto ped = get_player_ped();
                 const auto veh = ped.valid() ? get_player_vehicle(ped) : vise::NativeHandle{};
                 const auto target = veh.valid() ? veh : ped;
@@ -12384,14 +12463,11 @@ MenuPage Trainer::build_vehicle_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 repair_vehicle_full(inv_, veh);
-                runtime_ext(this).handling_tracker.clear_vehicle(veh);
+                runtime_ext_->handling_tracker.clear_vehicle(veh);
                 inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, static_cast<int32_t>(6));
                 inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, static_cast<int32_t>(7));
                 inv_.call<void>(natives::hash::RESET_VEHICLE_WHEELS, veh, true);
-                inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, veh, 0.0f);
-                inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, veh, 0.0f);
-                inv_.call<void>(natives::hash::SET_MUD_LEVEL_FOR_VEHICLE, veh, 0.0f);
-                inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
+                clean_vehicle(inv_, veh);
                 refill_vehicle_nitrous_and_fuel(inv_, veh);
                 notify("Full Pit Stop complete (Repaired, Washed, Refueled, Wheels Fixed)");
             });
@@ -12639,7 +12715,15 @@ MenuPage Trainer::build_vehicle_page() {
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.prevent_auto_shuffle = v; }));
 
     p.rows.push_back(make_toggle("Auto-Clean", "Continuously keeps your current vehicle spotless.", vst.auto_clean,
-        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.auto_clean = v; }));
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            vehicle_.auto_clean = v;
+            if (v) {
+                vehicle_.dirt_level = 0.0f;
+                vehicle_.interior_dirt_level = 0.0f;
+                vehicle_.mud_level = 0.0f;
+            }
+        }));
 
     p.rows.push_back(make_toggle("Auto-Flip Upright", "Automatically rights your vehicle when overturned.", vst.auto_flip,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.auto_flip = v; }));
@@ -12655,16 +12739,15 @@ MenuPage Trainer::build_vehicle_page() {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 vehicle_.dirt_level = 0.0f;
                 vehicle_.interior_dirt_level = 0.0f;
+                vehicle_.mud_level = 0.0f;
                 vehicle_.engine_health = 1.0f;
             }
             enqueue([this]() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 repair_vehicle_full(inv_, veh);
-                runtime_ext(this).handling_tracker.clear_vehicle(veh);
-                inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, veh, 0.0f);
-                inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, veh, 0.0f);
-                inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
+                runtime_ext_->handling_tracker.clear_vehicle(veh);
+                clean_vehicle(inv_, veh);
                 notify("Vehicle repaired & washed");
             });
         }));
@@ -12753,7 +12836,7 @@ MenuPage Trainer::build_vehicle_page() {
         [this](float v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.top_speed_mult = v; }
             enqueue([this, v]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) {
                     return;
@@ -12895,7 +12978,7 @@ MenuPage Trainer::build_vehicle_page() {
     p.rows.push_back(make_action("Delete Current Vehicle", "Removes your current vehicle from the world.",
         [this]() {
             enqueue([this]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto ped = get_player_ped();
                 const auto veh = get_player_vehicle(ped);
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
@@ -13036,7 +13119,11 @@ MenuPage Trainer::build_vehicle_mods_page() {
         vst.mud_level, 0.0f, 1.0f, 0.05f, "%.2f",
         [this](float v) {
             const float clamped = sanitize_unit_float(v, 0.0f);
-            { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.mud_level = clamped; }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.mud_level = clamped;
+                if (clamped > 0.0f) vehicle_.auto_clean = false;
+            }
             enqueue([this, clamped]() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
@@ -13322,7 +13409,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, true, v);
-                    runtime_ext(this).note_turn_signal(veh, true, v);
+                    runtime_ext_->note_turn_signal(veh, true, v);
                 }
             });
         }));
@@ -13336,7 +13423,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, false, v);
-                    runtime_ext(this).note_turn_signal(veh, false, v);
+                    runtime_ext_->note_turn_signal(veh, false, v);
                 }
             });
         }));
@@ -13383,7 +13470,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                     vehicle_.light_group_overrides[i] = v;
                 }
                 enqueue([this, i, ghash, v]() {
-                    auto& ext = runtime_ext(this);
+                    auto& ext = *runtime_ext_;
                     const auto veh = get_player_vehicle(get_player_ped());
                     if (!veh.valid()) { notify("Not in a vehicle"); return; }
                     inv_.call<void>(natives::hash::SET_LIGHTS_STATE, veh, ghash, v,
@@ -13420,7 +13507,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 vehicle_.hazards = false;
             }
             enqueue([this]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const bool hazards_were_on = ext.hazards_veh.valid();
                 if (hazards_were_on) {
                     // Groups are released just below; only the signals are handed back here.
@@ -13531,19 +13618,18 @@ MenuPage Trainer::build_vehicle_extras_page() {
         }));
 
     p.rows.push_back(make_action("Deep Wash (Exterior + Interior)",
-        "Clears both exterior and interior dirt (0.0) via _RESET_ALL_VEHICLE_DIRT.",
+        "Clears exterior and interior dirt, mud and vehicle decals.",
         [this]() {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 vehicle_.dirt_level = 0.0f;
                 vehicle_.interior_dirt_level = 0.0f;
+                vehicle_.mud_level = 0.0f;
             }
             enqueue([this]() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
-                inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, veh, 0.0f);
-                inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, veh, 0.0f);
+                clean_vehicle(inv_, veh);
                 notify("Deep washed exterior & interior");
             });
         }));
@@ -14390,7 +14476,7 @@ MenuPage Trainer::build_weapon_page() {
 
     p.rows.push_back(make_action(
         "Refill All Ammo",
-        "Refills ammunition across all carried verified weapons and restores your active weapon.",
+        "Fills reserves and magazines without changing your equipped weapon.",
         [this]() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
@@ -14413,7 +14499,7 @@ MenuPage Trainer::build_weapon_page() {
             }
             maybe_auto_save_profile();
             enqueue([this, next]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto ped = get_player_ped();
                 int32_t inv_id = -1;
                 if (apply_longarm_carry_limit_for_ped(inv_, ped, next, inv_id)) {
@@ -14630,8 +14716,7 @@ MenuPage Trainer::build_weapon_page() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
                 if (ped.valid()) {
-                    inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
-                    notify("Current weapon ammo refilled");
+                    runtime_ext_->ammo.request(ped, current_weapon_key(inv_, ped), true);
                 }
             });
         }));
@@ -17926,10 +18011,13 @@ MenuPage Trainer::build_misc_page() {
             });
         }));
 
-    p.rows.push_back(make_toggle("Pause Game", "Pauses or resumes the game world simulation.", mst.game_paused,
+    p.rows.push_back(make_toggle("Pause Game", "Pauses or resumes the game world simulation.", game_paused(),
         [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); misc_.game_paused = v; }
-            enqueue([this, v]() { inv_.call<void>(natives::hash::SET_GAME_PAUSED, v); });
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                if (shutting_down_.load(std::memory_order_acquire) || game_pause_.set(v)) return;
+            }
+            notify(v ? "Game pause unavailable" : "Could not resume game yet. Retrying.");
         }));
 
     return p;
@@ -18610,6 +18698,9 @@ MenuPage Trainer::build_settings_page() {
             "Rescans plugins/locales/*.json for community translation packs and overrides.",
             [this]() {
                 global_menu_i18n().refresh_locales();
+                for (const auto& warning : global_menu_i18n().take_load_warnings()) {
+                    log(VISE_LOG_WARN, warning);
+                }
                 notify("Locale files reloaded");
             }));
     }
@@ -24257,11 +24348,22 @@ void Trainer::sync_pause_quit_entry() {
     switch (pause_quit::registration_action(enabled, registered, can_register)) {
         case pause_quit::RegistrationAction::Register: {
             vise_handle_t handle{};
-            vise_status_t st = api.register_pause_entry(
-                pause_quit::kEntryLabel, &Trainer::on_pause_quit_select, nullptr, this,
-                VISE_PAUSE_ICON_STOCK, 6u, &handle);
+            vise_pause_entry_desc_v1 desc{};
+            desc.size = sizeof(desc);
+            desc.flags = VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL;
+            desc.label = vise::view(pause_quit::kEntryLabel);
+            desc.on_select = &Trainer::on_pause_quit_select;
+            desc.user = this;
+            desc.icon_kind = VISE_PAUSE_ICON_STOCK;
+            desc.icon_index = 6u;
+            vise_status_t st = api.register_pause_entry(&desc, &handle);
             if (st == VISE_ERR_INVALID_ARG || st == VISE_ERR_NOT_SUPPORTED) {
-                // Older hosts may not support the stock Quit icon.
+                desc.icon_kind = VISE_PAUSE_ICON_DEFAULT;
+                desc.icon_index = 0u;
+                st = api.register_pause_entry(&desc, &handle);
+            }
+            if (st == VISE_ERR_INVALID_ARG) {
+                // Hosts predating the flags already use individual rows.
                 st = api.register_pause_entry(
                     pause_quit::kEntryLabel, &Trainer::on_pause_quit_select, nullptr, this, &handle);
             }
@@ -25944,7 +26046,7 @@ void Trainer::reset_vehicle_handling_to_stock() {
         vehicle_.last_stance_result = StanceApplyResult::NoChange;
     }
     enqueue([this]() {
-        auto& ext = runtime_ext(this);
+        auto& ext = *runtime_ext_;
         const auto veh = get_player_vehicle(get_player_ped());
         const auto target = veh.valid() ? veh : ext.handling_veh;
         if (target.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target)) {
@@ -25990,7 +26092,7 @@ MenuPage Trainer::build_vehicle_handling_page() {
 
     auto request_apply = [this]() {
         enqueue([this]() {
-            auto& ext = runtime_ext(this);
+            auto& ext = *runtime_ext_;
             const auto veh = get_player_vehicle(get_player_ped());
             if (!veh.valid()) {
                 ext.stance_apply_requested = true;

@@ -50,6 +50,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -521,6 +522,8 @@ struct LiveDiagnosticsSnapshot {
     int64_t stash_cash = -1;        // Live VISE::_ADD_CASH(stash, 0) balance (< 0 unavailable)
 };
 
+struct TrainerRuntimeExt;
+
 // Clean-room GTA VI 1.0.2.1 trainer engine.
 // All native invocations happen strictly inside on_script_tick() / shutdown_restore()
 // on the game script thread. UI callbacks enqueue actions onto a thread-safe deque.
@@ -583,6 +586,8 @@ public:
 
     // Thread-safe overlay UI input state (used to suppress Freecam hotkeys during menu search).
     void set_menu_input_state(bool menu_open, bool search_active) noexcept;
+    [[nodiscard]] bool game_paused() const noexcept;
+    void resume_game() noexcept;
     // Overlay thread publishes the page currently on screen. The script thread
     // uses it to skip story-node polling on every other menu.
     void set_open_menu_page(std::string_view page_id);
@@ -788,6 +793,9 @@ public:
     [[nodiscard]] VehicleHandlingTuning vehicle_handling_tuning() const;
 
 private:
+    // Owned here so implicit DLL detach never depends on global destruction order.
+    std::unique_ptr<TrainerRuntimeExt> runtime_ext_;
+
     struct SelfState {
         bool god_mode = false;
         bool infinite_health = false;
@@ -1048,7 +1056,6 @@ private:
     struct MiscState {
         bool hide_hud = false;
         bool hide_minimap = false;
-        bool game_paused = false;
     };
 
     enum class SpawnPhase {
@@ -1644,6 +1651,7 @@ private:
     chaos_logic::Config chaos_{};
     BodyguardState bodyguard_cfg_{};
     MiscState misc_{};
+    scarlett::GamePause game_pause_;
     MenuSettings settings_{};
     // -1 until Settings reads vise.ini. 0 off, 1 on.
     mutable std::atomic<int> update_reminder_cache_{-1};

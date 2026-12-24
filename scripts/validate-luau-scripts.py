@@ -328,6 +328,7 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_SHOW_OBJECTIVE": "buf,i32->u32",
     "VISE::_CLEAR_OBJECTIVE": "u32->b",
     "VISE::_START_GPS_ROUTE": "i32,u32,u32,v3,h->i32",
+    "VISE::_START_GPS_ROUTE_TO_BLIP": "i32,u32,u32,i32->i32",
     "VISE::_SET_ENTITY_CAN_BREAK": "h,b->i32",
     "VISE::_ADD_CASH": "u32,i64->i64",
     "VISE::_GET_BANK_BALANCE": "u32->i64",
@@ -358,16 +359,21 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_WARDROBE_GRANT": "u64,u64,u64->i32",
     "VISE::_WARDROBE_GRANT_V": "u64,u64,u64,u64->i32",
     "VISE::_ITEM_INFO_PRELOAD": "u64,u64->i32",
+    "VISE::_ITEM_OWN_KIT": "u64->i32",
     "VISE::_WARDROBE_SLOT_OF": "u64->u32",
     "VISE::_ITEM_SET_ADD_LIKE": "u64,u64->i32",
     "VISE::_ITEM_SET_ADD_SECTION": "u64,u64,u64,u64->i32",
     "VISE::_TEXT_SET": "u64,buf->i32",
     "VISE::_ITEM_SET_NAME": "u64,buf->i32",
+    "VISE::_ITEM_COST_SET": "u64,u64,u64->i32",
+    "VISE::_ITEM_COST_CLEAR": "u64->i32",
     "VISE::_STORE_ITEM_ADD": "u64,u64,u64->i32",
     "VISE::_ITEM_SET_ADD_TO_NODE": "u64,u64->i32",
     "VISE::_STORE_ITEM_INFO": "u64->i32",
     "VISE::_STORE_OPEN_SECTION": "u64,u64->i32",
     "VISE::_STORE_KIT_LOADED": "u64->i32",
+    "VISE::_STORE_ITEM_SHOW": "u64,u64->i32",
+    "VISE::_GAME_MEMORY": "->i32",
     "VISE::_STORE_RACKS_WATCH": "->i32",
     "VISE::_STORE_COUNTER_OPEN": "f32,f32,f32,f32->i32",
     "VISE::_PHONE_NOTIFY": "u32,buf,buf,buf,u32->u32",
@@ -429,6 +435,7 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X564953454F424A31": "VISE::_SHOW_OBJECTIVE",
     "0X564953454F424A30": "VISE::_CLEAR_OBJECTIVE",
     "0X5649534547505331": "VISE::_START_GPS_ROUTE",
+    "0X5649534547505332": "VISE::_START_GPS_ROUTE_TO_BLIP",
     "0X5649534546524731": "VISE::_SET_ENTITY_CAN_BREAK",
     "0X5649534543415331": "VISE::_ADD_CASH",
     "0X5649534542414E4B": "VISE::_GET_BANK_BALANCE",
@@ -459,16 +466,21 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X5649534557475254": "VISE::_WARDROBE_GRANT",
     "0X5649534557475256": "VISE::_WARDROBE_GRANT_V",
     "0X5649534549505245": "VISE::_ITEM_INFO_PRELOAD",
+    "0X56495345494B4954": "VISE::_ITEM_OWN_KIT",
     "0X5649534557534C54": "VISE::_WARDROBE_SLOT_OF",
     "0X564953455341444C": "VISE::_ITEM_SET_ADD_LIKE",
     "0X5649534553414453": "VISE::_ITEM_SET_ADD_SECTION",
     "0X5649534554585354": "VISE::_TEXT_SET",
     "0X56495345494E414D": "VISE::_ITEM_SET_NAME",
+    "0X5649534549435354": "VISE::_ITEM_COST_SET",
+    "0X564953454943434C": "VISE::_ITEM_COST_CLEAR",
     "0X5649534553544941": "VISE::_STORE_ITEM_ADD",
     "0X564953455341544E": "VISE::_ITEM_SET_ADD_TO_NODE",
     "0X5649534553544946": "VISE::_STORE_ITEM_INFO",
     "0X564953454F50534E": "VISE::_STORE_OPEN_SECTION",
     "0X56495345534B4954": "VISE::_STORE_KIT_LOADED",
+    "0X5649534553545348": "VISE::_STORE_ITEM_SHOW",
+    "0X564953454D454D47": "VISE::_GAME_MEMORY",
     "0X56495345524B5754": "VISE::_STORE_RACKS_WATCH",
     "0X56495345434E5452": "VISE::_STORE_COUNTER_OPEN",
     "0X5649534550484E31": "VISE::_PHONE_NOTIFY",
@@ -2962,6 +2974,7 @@ GAMEUI_TOP_FUNCS: frozenset[str] = frozenset(
         "text_override",
         "save_get",
         "save_set",
+        "save_reset",
     }
 )
 
@@ -2972,6 +2985,7 @@ GAMEUI_SUBTABLES: dict[str, frozenset[str]] = {
             "app_remove",
             "app_poll",
             "app_lock",
+            "app_dot",
             "label_watch",
             "label_show",
             "label_rows",
@@ -3694,6 +3708,22 @@ def validate_source(
             hashes_checked += 1
             checked_call_targets.add((m.start("target"), m.end("target")))
             h_key = unquoted.upper()
+            in_string = masked_code[m.start()] != code[m.start()]
+            if fn == "call" and unquoted == target_raw and not in_string:
+                diagnostics.append(
+                    Diagnostic(
+                        file=file_label,
+                        line=line,
+                        column=col,
+                        severity="error",
+                        rule="unquoted-native-hash",
+                        hash=normalize_hex64(h_key),
+                        message=(
+                            f'vise.native.call takes a hash as a string. Write "{normalize_hex64(h_key)}": '
+                            "a Luau number does not hold all 64 bits, and the call fails."
+                        ),
+                    )
+                )
             vise_name = VISE_BUILTIN_NATIVE_HASHES.get(h_key)
             entry = catalog.by_hash.get(h_key)
             if vise_name is not None:

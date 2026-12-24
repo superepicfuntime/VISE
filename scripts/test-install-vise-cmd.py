@@ -891,6 +891,46 @@ class InstallViseCmdTests(unittest.TestCase):
         self.run_installer("/install")
         self.assertTrue(self.exists("plugins/hello.asi"))
 
+    def test_korean_locale_preserves_community_override(self) -> None:
+        rel = "plugins/locales/ko-KR.json"
+        self.make_bundle("1")
+        pack = self.bundle / rel
+        pack.parent.mkdir()
+        pack.write_text('{"Settings":"bundle"}')
+        self.write(rel, '{"Settings":"custom"}')
+        self.run_installer("/install")
+        self.assertEqual(self.read(rel), '{"Settings":"custom"}')
+        self.assertNotIn(rel, json.loads(self.read(".vise-install-manifest.json"))["installed_files"])
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read(rel), '{"Settings":"custom"}')
+
+    def test_korean_locale_upgrade_and_local_edits(self) -> None:
+        rel = "plugins/locales/ko-KR.json"
+        self.make_bundle("1")
+        pack = self.bundle / rel
+        pack.parent.mkdir()
+        for version in ("1", "2"):
+            pack.write_text(version)
+            self.run_installer("/install")
+            self.assertEqual(self.read(rel), version)
+        self.write(rel, "edited")
+        pack.write_text("3")
+        self.run_installer("/install")
+        self.assertEqual(self.read(rel), "edited")
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read(rel), "edited")
+
+    def test_korean_locale_in_place_without_inventory(self) -> None:
+        rel = "plugins/locales/ko-KR.json"
+        self.make_bundle("1")
+        shutil.copytree(self.bundle, self.runner, dirs_exist_ok=True)
+        self.bundle = self.runner
+        self.write(rel, "personal")
+        self.run_installer("/install")
+        self.assertNotIn(rel, json.loads(self.read(".vise-install-manifest.json"))["installed_files"])
+        self.run_installer("/uninstall")
+        self.assertEqual(self.read(rel), "personal")
+
     def test_vicehook_install_upgrade_backup_uninstall_and_locales_preserved(self) -> None:
         self.write("ViceHook.dll", "upstream vicehook")
         self.write("plugins/locales/pt-BR.json", '{"_name": "Portugues BR"}\n')
@@ -950,7 +990,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.make_bundle("1")
         (self.bundle / "ViceHook.dll").write_bytes(b"bundled compatibility bridge")
         result = self.run_installer("/install")
-        self.assertIn("Kerosene-compatible bridge", result)
+        self.assertIn("ViceHook 0.30.0 / Kerosene-compatible bridge", result)
         self.assertEqual(self.read("ViceHook.dll"), "bundled compatibility bridge")
         self.assertFalse(self.exists("plugins/ViceHook.dll"))
         self.assertEqual(self.read("plugins/ViceHook.dll.pre-vise.bak"), "standalone plugin bridge")
@@ -1032,6 +1072,7 @@ class InstallViseCmdTests(unittest.TestCase):
             zf.writestr("mods/Kerosene.asi", f"kerosene asi {version}")
             zf.writestr("mods/Kerosene/banner.png", f"banner {version}")
             zf.writestr("mods/Kerosene/themes/dark.ini", f"[theme]\nname=dark-{version}\n")
+            zf.writestr("mods/Kerosene/themes/update.sh", "unexpected")
             zf.writestr("mods/Kerosene/update.bat", "@echo off\n")
             zf.writestr("mods/Kerosene/updater/install.bat", "@echo off\n")
             zf.writestr("mods/Kerosene/ViceHook.dll", "nested foreign vicehook")
@@ -1217,6 +1258,8 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertFalse(self.exists("plugins/ViceHook.dll"))
         self.assertFalse(self.exists("plugins/Kerosene/ViceHook.dll"))
         self.assertFalse(self.exists("plugins/Kerosene/update.bat"))
+        self.assertTrue(self.exists("plugins/Kerosene/licenses/Kerosene-LICENSE.txt"))
+        self.assertFalse(self.exists("plugins/Kerosene/themes/update.sh"))
         self.assertFalse(self.exists("plugins/Kerosene/updater/install.bat"))
         self.assertFalse(self.exists("plugins/escaped.dll"))
         self.assertFalse(self.exists("mods/ViceHook.dll"))

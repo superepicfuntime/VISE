@@ -99,6 +99,10 @@ zone comes from the item's category (the clone keeps the watch's 0x4A82D6BD -> w
   with +0x08..+0x17 zeroed, one variant (copy of the template variant, currencies = {cash, price},
   no unlocks), all from the game allocator 0x04D9C140; put back once a second if the table is
   rebuilt (`keep_native_store`).
+- `VISE::_ITEM_COST_SET(item, cash_price, template)` (0x5649534549435354) uses the same cost table
+  without installing the source-list hook. It saves the current stock record before overriding it.
+  `VISE::_ITEM_COST_CLEAR(item)` (0x564953454943434C) restores that record, resumes a store
+  price or removes the inserted row. See [Item prices](native-wardrobe-store.md#item-prices).
 - `VISE::_ITEM_SET_ADD_TO_NODE(node_key, item)` (0x564953455341544E): appends the item to every
   node with that key (the lists racks open).
 - `VISE::_STORE_ITEM_INFO(item)` (0x5649534553544946): logs listing, price record and hook hits.
@@ -151,7 +155,9 @@ the section's entries into every item list under the store root (tag 0xD3B360C4 
 arrays replaced via the game allocator, like _ITEM_SET_ADD_TO_NODE) and, while it runs, the
 source-list hook answers yes for mod store items and no for every other item in those lists. Any
 rack then opens a list of the section's items in the game's own menu (header = the rack's own
-category name). Outside the redirect the copies answer no. The time is stretched by 20 s on every
+category name, a text lookup of the list's key; while the redirect runs that lookup answers with
+the section's `_TEXT_SET` name. The title goes through the LocalizedText lookup 0x037580D0, not the plain one:
+`func_20F09A` builds `StoreName` / `PreviousStoreName` with `_CREATE_LOCALIZED_TEXT(0, node key)`). Outside the redirect the copies answer no. The time is stretched by 20 s on every
 answer given while it runs (a menu being built), capped by the caller's seconds (max 900).
 Untested in game.
 

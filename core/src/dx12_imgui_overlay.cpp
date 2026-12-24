@@ -1,6 +1,8 @@
 #include <vise/dx12_imgui_overlay.hpp>
 #include <vise/dev_bridge.hpp>
 #include <vise/overlay_asset_validation.hpp>
+#include <vise/overlay_hdr.hpp>
+#include "pause_button_icons.hpp"
 
 #ifdef _WIN32
 
@@ -22,6 +24,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -31,6 +34,11 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 
 #include <objbase.h>
 #include <wincodec.h>
+#include <dxgi1_6.h>
+
+#if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
+#  include <d3dcompiler.h>
+#endif
 
 namespace vise::core {
 
@@ -189,6 +197,7 @@ thread_local uint32_t g_wndproc_depth = 0u;
 
 std::atomic<uint64_t> g_temp_class_seq{0u};
 thread_local bool g_in_overlay_internal = false;
+thread_local ID3D12CommandQueue* g_tls_direct_queue = nullptr;
 thread_local uint32_t g_present_depth = 0u;
 thread_local uint32_t g_execute_lists_depth = 0u;
 thread_local uint32_t g_resize_depth = 0u;
@@ -1570,6 +1579,7 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     }
 
     ++g_overlay_generation;
+    vise::offline::pause_icons::bump_overlay_generation();
     g_overlay_resizing = false;
     g_active_overlay = this;
     installed_.store(true, std::memory_order_release);
@@ -1629,6 +1639,9 @@ void Dx12ImGuiOverlay::uninstall() noexcept
     target_swap_chain_ = nullptr;
     target_command_queue_ = nullptr;
     observed_queue_.Reset();
+    queue_latched_.store(false, std::memory_order_release);
+    queue_rebind_pending_.store(false, std::memory_order_release);
+    present_queue_authoritative_ = false;
     hook_chain_.Reset();
     hook_queue_.Reset();
 
@@ -1794,12 +1807,14 @@ void Dx12ImGuiOverlay::set_hud_fn(RenderFn fn)
     has_hud_fn_.store(has_fn, std::memory_order_release);
 }
 
-void Dx12ImGuiOverlay::set_key_fn(KeyFn fn, std::function<bool(uint32_t)> blocked)
+void Dx12ImGuiOverlay::set_key_fn(KeyFn fn, std::function<bool(uint32_t)> blocked,
+                                  InputFilter filter)
 {
     std::lock_guard<std::mutex> lock(config_mutex_);
     const bool has_fn = static_cast<bool>(fn);
     key_fn_ = std::move(fn);
     key_blocked_ = std::move(blocked);
+    input_filter_ = std::move(filter);
     has_key_fn_.store(has_fn, std::memory_order_release);
 }
 
@@ -3521,11 +3536,22 @@ bool Dx12ImGuiOverlay::matches_swap_chain(IDXGISwapChain* swap_chain) const noex
 {
     if (swap_chain == nullptr)
         return false;
+    IDXGISwapChain* bound = nullptr;
     if (swap_chain_ != nullptr)
-        return static_cast<IDXGISwapChain*>(swap_chain_.Get()) == swap_chain;
-    if (target_swap_chain_ != nullptr)
-        return static_cast<IDXGISwapChain*>(target_swap_chain_) == swap_chain;
-    return true;
+        bound = swap_chain_.Get();
+    else if (target_swap_chain_ != nullptr)
+        bound = target_swap_chain_;
+    else
+        return true;
+    if (bound == swap_chain)
+        return true;
+
+    ComPtr<IUnknown> bound_unknown;
+    ComPtr<IUnknown> incoming_unknown;
+    if (FAILED(bound->QueryInterface(IID_PPV_ARGS(&bound_unknown))) ||
+        FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&incoming_unknown))))
+        return false;
+    return same_swap_chain_identity(bound, swap_chain, bound_unknown.Get(), incoming_unknown.Get());
 }
 
 void Dx12ImGuiOverlay::alloc_srv_descriptor(ImGui_ImplDX12_InitInfo* info,
@@ -3947,6 +3973,7 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
     imgui_frame_fences_.fill(0u);
     imgui_render_index_ = 0u;
     next_fence_value_.store(0u, std::memory_order_release);
+    command_list_fence_ = 0u;
     buffers_need_recreate_ = false;
 
     width_.store(desc1.Width, std::memory_order_relaxed);
@@ -4197,6 +4224,466 @@ void Dx12ImGuiOverlay::draw_overlay_ui() noexcept
 #endif
 }
 
+namespace {
+
+void append_vise_log_line(std::string_view line) noexcept
+{
+    try {
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&append_vise_log_line),
+                                &module)) {
+            return;
+        }
+        wchar_t module_path[1024]{};
+        const DWORD length = GetModuleFileNameW(module, module_path, 1024u);
+        if (length == 0u || length >= 1024u)
+            return;
+
+        std::filesystem::path dir = std::filesystem::path(module_path).parent_path();
+        std::filesystem::path chosen;
+        for (int hop = 0; hop < 4 && !dir.empty(); ++hop) {
+            std::error_code ec;
+            const std::filesystem::path candidate = dir / L"vise.log";
+            if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+                chosen = candidate;
+                break;
+            }
+            dir = dir.parent_path();
+        }
+        if (chosen.empty())
+            chosen = std::filesystem::path(module_path).parent_path() / L"vise.log";
+
+        FILE* file = nullptr;
+        if (_wfopen_s(&file, chosen.c_str(), L"ab") != 0 || file == nullptr)
+            return;
+        if (!line.empty())
+            (void)std::fwrite(line.data(), 1u, line.size(), file);
+        (void)std::fputc('\n', file);
+        (void)std::fclose(file);
+    } catch (...) {
+    }
+}
+
+void note_overlay_log_once(std::atomic<bool>& flag, const char* message) noexcept
+{
+    bool expected = false;
+    if (message == nullptr ||
+        !flag.compare_exchange_strong(expected, true, std::memory_order_relaxed))
+        return;
+    OutputDebugStringA(message);
+    OutputDebugStringA("\n");
+    append_vise_log_line(message);
+}
+
+#if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
+// Kept in lockstep with overlay_hdr.cpp (sRGB, Rec.709 to Rec.2020, ST.2084).
+constexpr char kHdrCompositeHlsl[] = R"hlsl(
+cbuffer Params : register(b0) {
+    float paper_white;
+    uint mode;
+    float pad0;
+    float pad1;
+};
+Texture2D ui_tex : register(t0);
+Texture2D dst_tex : register(t1);
+
+struct VsOut {
+    float4 pos : SV_Position;
+};
+
+VsOut vs_main(uint id : SV_VertexID) {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    VsOut o;
+    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+
+float3 srgb_to_linear(float3 c) {
+    c = max(c, 0.0);
+    float3 lo = c / 12.92;
+    float3 hi = pow((c + 0.055) / 1.055, 2.4);
+    return lerp(lo, hi, step(0.04045, c));
+}
+
+float3 rec709_to_rec2020(float3 c) {
+    return float3(
+        dot(c, float3(0.6274039149, 0.3292830384, 0.0433130468)),
+        dot(c, float3(0.0690972894, 0.9195403951, 0.0113623155)),
+        dot(c, float3(0.0163914389, 0.0880133078, 0.8955952534)));
+}
+
+float pq_oetf(float L) {
+    L = max(L, 0.0);
+    float Lm = pow(L, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * Lm) / (1.0 + 18.6875 * Lm), 78.84375);
+}
+
+float pq_eotf(float N) {
+    N = saturate(N);
+    float Np = pow(N, 1.0 / 78.84375);
+    float num = max(Np - 0.8359375, 0.0);
+    float den = 18.8515625 - 18.6875 * Np;
+    return pow(num / max(den, 1.0e-6), 1.0 / 0.1593017578125);
+}
+
+float4 ps_main(VsOut i) : SV_Target {
+    int2 pix = int2(i.pos.xy);
+    float4 ui = ui_tex.Load(int3(pix, 0));
+    float4 dst = dst_tex.Load(int3(pix, 0));
+    float a = saturate(ui.a);
+    float3 straight = (a > 1.0e-4) ? max(ui.rgb / a, 0.0) : float3(0.0, 0.0, 0.0);
+    float3 lin709 = srgb_to_linear(straight);
+    if (mode == 0u) {
+        float scale = paper_white / 80.0;
+        float3 src = lin709 * scale;
+        float3 outc = src * a + dst.rgb * (1.0 - a);
+        return float4(outc, dst.a);
+    }
+    float scale = paper_white / 10000.0;
+    float3 src = rec709_to_rec2020(lin709) * scale;
+    float3 dst_lin = float3(pq_eotf(dst.r), pq_eotf(dst.g), pq_eotf(dst.b));
+    float3 out_lin = src * a + dst_lin * (1.0 - a);
+    return float4(pq_oetf(out_lin.r), pq_oetf(out_lin.g), pq_oetf(out_lin.b), dst.a);
+}
+)hlsl";
+#endif
+
+} // namespace
+
+void Dx12ImGuiOverlay::note_swapchain_color_space(int32_t color_space) noexcept
+{
+    swapchain_color_space_.store(color_space, std::memory_order_relaxed);
+}
+
+int32_t Dx12ImGuiOverlay::query_output_color_space() noexcept
+{
+    if (output_color_space_valid_)
+        return output_color_space_;
+    if (!swap_chain_)
+        return kOverlayColorSpaceUnknown;
+
+    Microsoft::WRL::ComPtr<IDXGIOutput> output;
+    if (FAILED(swap_chain_->GetContainingOutput(&output)) || output == nullptr)
+        return kOverlayColorSpaceUnknown;
+
+    Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+    if (FAILED(output.As(&output6)) || output6 == nullptr)
+        return kOverlayColorSpaceUnknown;
+
+    DXGI_OUTPUT_DESC1 desc{};
+    if (FAILED(output6->GetDesc1(&desc)))
+        return kOverlayColorSpaceUnknown;
+
+    output_color_space_ = static_cast<int32_t>(desc.ColorSpace);
+    output_color_space_valid_ = true;
+    return output_color_space_;
+}
+
+void Dx12ImGuiOverlay::read_hdr_env() noexcept
+{
+    if (hdr_env_read_)
+        return;
+    hdr_env_read_ = true;
+
+    char flag[64]{};
+    char nits[64]{};
+    const DWORD flag_len = GetEnvironmentVariableA("VISE_OVERLAY_HDR", flag, static_cast<DWORD>(sizeof(flag)));
+    const DWORD nits_len = GetEnvironmentVariableA("VISE_OVERLAY_HDR_NITS", nits, static_cast<DWORD>(sizeof(nits)));
+    const char* flag_text = (flag_len > 0u && flag_len < sizeof(flag)) ? flag : nullptr;
+    const char* nits_text = (nits_len > 0u && nits_len < sizeof(nits)) ? nits : nullptr;
+    const OverlayHdrSettings settings = overlay_hdr_settings_from_env(flag_text, nits_text);
+    hdr_env_off_ = !settings.enabled;
+    hdr_paper_nits_ = settings.paper_white_nits;
+}
+
+void Dx12ImGuiOverlay::log_hdr_state(uint32_t format, int hdr_mode) noexcept
+{
+    try {
+        char format_label[64]{};
+        overlay_dxgi_format_label(format, format_label, sizeof(format_label));
+        const char* mode_name =
+            overlay_hdr_mode_name(static_cast<OverlayHdrMode>(hdr_mode));
+        const int output_cs = output_color_space_valid_ ? output_color_space_
+                                                        : kOverlayColorSpaceUnknown;
+        char line[320]{};
+        const int wrote = std::snprintf(
+            line,
+            sizeof(line),
+            "[info] DX12 overlay swapchain format=%s (%u) hdr=%s paper_white_nits=%.1f "
+            "swapchain_colorspace=%d output_colorspace=%d",
+            format_label,
+            format,
+            mode_name,
+            static_cast<double>(hdr_paper_nits_),
+            static_cast<int>(swapchain_color_space_.load(std::memory_order_relaxed)),
+            output_cs);
+        if (wrote <= 0)
+            return;
+        const std::string signature(line);
+        if (signature == hdr_log_signature_)
+            return;
+        hdr_log_signature_ = signature;
+        append_vise_log_line(signature);
+        OutputDebugStringA(line);
+        OutputDebugStringA("\n");
+    } catch (...) {
+    }
+}
+
+void Dx12ImGuiOverlay::release_hdr_resources() noexcept
+{
+    hdr_ui_target_.Reset();
+    hdr_dst_copy_.Reset();
+    hdr_rtv_heap_.Reset();
+    hdr_srv_heap_.Reset();
+    hdr_pso_.Reset();
+    hdr_root_.Reset();
+    hdr_ui_rtv_.ptr = 0u;
+    hdr_ui_srv_.ptr = 0u;
+    hdr_dst_srv_.ptr = 0u;
+    hdr_target_width_ = 0u;
+    hdr_target_height_ = 0u;
+    hdr_dst_format_ = DXGI_FORMAT_UNKNOWN;
+    hdr_pso_format_ = DXGI_FORMAT_UNKNOWN;
+}
+
+HRESULT Dx12ImGuiOverlay::bind_imgui_dx12(DXGI_FORMAT rtv_format) noexcept
+{
+#if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
+    (void)rtv_format;
+    return E_NOTIMPL;
+#else
+    if (imgui_dx12_init_) {
+        ImGui_ImplDX12_Shutdown();
+        imgui_dx12_init_ = false;
+    }
+
+    ImGui_ImplDX12_InitInfo init_info{};
+    init_info.Device = device_.Get();
+    init_info.CommandQueue = command_queue_.Get();
+    init_info.NumFramesInFlight = static_cast<int>(frame_ring_size);
+    init_info.RTVFormat = rtv_format;
+    init_info.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    init_info.UserData = this;
+    init_info.SrvDescriptorHeap = srv_heap_.Get();
+    init_info.SrvDescriptorAllocFn = &Dx12ImGuiOverlay::alloc_srv_descriptor;
+    init_info.SrvDescriptorFreeFn = &Dx12ImGuiOverlay::free_srv_descriptor;
+    if (!ImGui_ImplDX12_Init(&init_info))
+        return E_FAIL;
+
+    imgui_dx12_init_ = true;
+    imgui_rtv_format_ = rtv_format;
+    return S_OK;
+#endif
+}
+
+HRESULT Dx12ImGuiOverlay::ensure_hdr_pipeline(DXGI_FORMAT rtv_format) noexcept
+{
+#if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
+    (void)rtv_format;
+    return E_NOTIMPL;
+#else
+    if (hdr_pipeline_failed_)
+        return E_FAIL;
+    if (hdr_root_ && hdr_pso_ && hdr_pso_format_ == rtv_format)
+        return S_OK;
+    if (!device_)
+        return E_UNEXPECTED;
+
+    hdr_pso_.Reset();
+
+    if (!hdr_root_) {
+        D3D12_DESCRIPTOR_RANGE ranges[2]{};
+        ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        ranges[0].NumDescriptors = 1u;
+        ranges[0].BaseShaderRegister = 0u;
+        ranges[0].RegisterSpace = 0u;
+        ranges[0].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        ranges[1] = ranges[0];
+        ranges[1].BaseShaderRegister = 1u;
+
+        D3D12_ROOT_PARAMETER params[3]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0u;
+        params[0].Constants.RegisterSpace = 0u;
+        params[0].Constants.Num32BitValues = 4u;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1u;
+        params[1].DescriptorTable.pDescriptorRanges = &ranges[0];
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[2].DescriptorTable.NumDescriptorRanges = 1u;
+        params[2].DescriptorTable.pDescriptorRanges = &ranges[1];
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_ROOT_SIGNATURE_DESC root_desc{};
+        root_desc.NumParameters = 3u;
+        root_desc.pParameters = params;
+        root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        Microsoft::WRL::ComPtr<ID3DBlob> serialized;
+        Microsoft::WRL::ComPtr<ID3DBlob> error;
+        HRESULT hr = D3D12SerializeRootSignature(
+            &root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &error);
+        if (FAILED(hr)) {
+            hdr_pipeline_failed_ = true;
+            return hr;
+        }
+        hr = device_->CreateRootSignature(
+            0u, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            IID_PPV_ARGS(&hdr_root_));
+        if (FAILED(hr)) {
+            hdr_pipeline_failed_ = true;
+            return hr;
+        }
+    }
+
+    Microsoft::WRL::ComPtr<ID3DBlob> vs;
+    Microsoft::WRL::ComPtr<ID3DBlob> ps;
+    Microsoft::WRL::ComPtr<ID3DBlob> error;
+    const UINT compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS;
+    HRESULT hr = D3DCompile(
+        kHdrCompositeHlsl, sizeof(kHdrCompositeHlsl) - 1u, "vise_overlay_hdr.hlsl",
+        nullptr, nullptr, "vs_main", "vs_5_0", compile_flags, 0u, &vs, &error);
+    if (FAILED(hr)) {
+        hdr_pipeline_failed_ = true;
+        return hr;
+    }
+    hr = D3DCompile(
+        kHdrCompositeHlsl, sizeof(kHdrCompositeHlsl) - 1u, "vise_overlay_hdr.hlsl",
+        nullptr, nullptr, "ps_main", "ps_5_0", compile_flags, 0u, &ps, &error);
+    if (FAILED(hr)) {
+        hdr_pipeline_failed_ = true;
+        return hr;
+    }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc{};
+    pso_desc.pRootSignature = hdr_root_.Get();
+    pso_desc.VS.pShaderBytecode = vs->GetBufferPointer();
+    pso_desc.VS.BytecodeLength = vs->GetBufferSize();
+    pso_desc.PS.pShaderBytecode = ps->GetBufferPointer();
+    pso_desc.PS.BytecodeLength = ps->GetBufferSize();
+    pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso_desc.SampleMask = UINT_MAX;
+    pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso_desc.RasterizerState.DepthClipEnable = TRUE;
+    pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso_desc.NumRenderTargets = 1u;
+    pso_desc.RTVFormats[0] = rtv_format;
+    pso_desc.SampleDesc.Count = 1u;
+    hr = device_->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&hdr_pso_));
+    if (FAILED(hr)) {
+        hdr_pipeline_failed_ = true;
+        return hr;
+    }
+    hdr_pso_format_ = rtv_format;
+    return S_OK;
+#endif
+}
+
+HRESULT Dx12ImGuiOverlay::ensure_hdr_targets(uint32_t width,
+                                             uint32_t height,
+                                             DXGI_FORMAT dst_format) noexcept
+{
+    if (!device_ || width == 0u || height == 0u)
+        return E_INVALIDARG;
+    if (hdr_ui_target_ && hdr_dst_copy_ && hdr_srv_heap_ && hdr_rtv_heap_ &&
+        hdr_target_width_ == width && hdr_target_height_ == height &&
+        hdr_dst_format_ == dst_format) {
+        return S_OK;
+    }
+
+    hdr_ui_target_.Reset();
+    hdr_dst_copy_.Reset();
+    hdr_target_width_ = 0u;
+    hdr_target_height_ = 0u;
+    hdr_dst_format_ = DXGI_FORMAT_UNKNOWN;
+
+    if (!hdr_rtv_heap_) {
+        D3D12_DESCRIPTOR_HEAP_DESC heap{};
+        heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        heap.NumDescriptors = 1u;
+        const HRESULT hr = device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&hdr_rtv_heap_));
+        if (FAILED(hr))
+            return hr;
+        hdr_ui_rtv_ = hdr_rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+    }
+    if (!hdr_srv_heap_) {
+        D3D12_DESCRIPTOR_HEAP_DESC heap{};
+        heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heap.NumDescriptors = 2u;
+        heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        const HRESULT hr = device_->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&hdr_srv_heap_));
+        if (FAILED(hr))
+            return hr;
+        const UINT increment =
+            device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        hdr_ui_srv_ = hdr_srv_heap_->GetGPUDescriptorHandleForHeapStart();
+        hdr_dst_srv_ = hdr_ui_srv_;
+        hdr_dst_srv_.ptr += increment;
+    }
+
+    D3D12_HEAP_PROPERTIES heap_props{};
+    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC ui_desc{};
+    ui_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    ui_desc.Width = width;
+    ui_desc.Height = height;
+    ui_desc.DepthOrArraySize = 1u;
+    ui_desc.MipLevels = 1u;
+    ui_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    ui_desc.SampleDesc.Count = 1u;
+    ui_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_CLEAR_VALUE clear{};
+    clear.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    HRESULT hr = device_->CreateCommittedResource(
+        &heap_props, D3D12_HEAP_FLAG_NONE, &ui_desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        &clear, IID_PPV_ARGS(&hdr_ui_target_));
+    if (FAILED(hr))
+        return hr;
+
+    D3D12_RESOURCE_DESC copy_desc = ui_desc;
+    copy_desc.Format = dst_format;
+    copy_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    hr = device_->CreateCommittedResource(
+        &heap_props, D3D12_HEAP_FLAG_NONE, &copy_desc, D3D12_RESOURCE_STATE_COPY_DEST,
+        nullptr, IID_PPV_ARGS(&hdr_dst_copy_));
+    if (FAILED(hr))
+        return hr;
+
+    D3D12_RENDER_TARGET_VIEW_DESC rtv{};
+    rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    device_->CreateRenderTargetView(hdr_ui_target_.Get(), &rtv, hdr_ui_rtv_);
+
+    const UINT srv_increment =
+        device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE ui_cpu = hdr_srv_heap_->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE dst_cpu = ui_cpu;
+    dst_cpu.ptr += srv_increment;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC ui_srv{};
+    ui_srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    ui_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    ui_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    ui_srv.Texture2D.MipLevels = 1u;
+    device_->CreateShaderResourceView(hdr_ui_target_.Get(), &ui_srv, ui_cpu);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC dst_srv = ui_srv;
+    dst_srv.Format = normalize_rtv_format(dst_format);
+    device_->CreateShaderResourceView(hdr_dst_copy_.Get(), &dst_srv, dst_cpu);
+
+    hdr_target_width_ = width;
+    hdr_target_height_ = height;
+    hdr_dst_format_ = dst_format;
+    return S_OK;
+}
+
 HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
@@ -4290,6 +4777,13 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
     const auto completed = fence_->GetCompletedValue();
     if (completed == (std::numeric_limits<UINT64>::max)())
         return DXGI_ERROR_DEVICE_REMOVED;
+    if (!overlay_command_list_is_reusable(completed, command_list_fence_)) {
+        note_overlay_log_once(
+            list_busy_noted_,
+            "VISE: skipped an overlay draw because the previous command list is still "
+            "on the GPU (Present/Present1 or a frame-gen present overlapped)");
+        return S_FALSE;
+    }
     if (completed < imgui_frame_fences_[imgui_slot])
         return S_FALSE;
 
@@ -4308,23 +4802,30 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
 
     ID3D12Resource* back_buffer = slot.render_target.Get();
 
-    D3D12_RESOURCE_BARRIER to_rt{};
-    to_rt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    to_rt.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-    to_rt.Transition.pResource = back_buffer;
-    to_rt.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    to_rt.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-    to_rt.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    command_list_->ResourceBarrier(1u, &to_rt);
-
-    command_list_->OMSetRenderTargets(1u, &slot.rtv_handle, FALSE, nullptr);
-
-    ID3D12DescriptorHeap* heaps[] = {srv_heap_.Get()};
-    command_list_->SetDescriptorHeaps(1u, heaps);
+    read_hdr_env();
+    if (!output_color_space_valid_)
+        (void)query_output_color_space();
+    const DXGI_FORMAT back_desc_format = back_buffer->GetDesc().Format;
+    const OverlayHdrMode hdr_mode = classify_overlay_hdr(
+        static_cast<uint32_t>(back_desc_format),
+        swapchain_color_space_.load(std::memory_order_relaxed),
+        output_color_space_valid_ ? output_color_space_ : kOverlayColorSpaceUnknown,
+        hdr_env_off_);
+    log_hdr_state(static_cast<uint32_t>(back_desc_format), static_cast<int>(hdr_mode));
+    const bool hdr = hdr_mode != OverlayHdrMode::sdr;
+    const DXGI_FORMAT imgui_format =
+        hdr ? DXGI_FORMAT_R8G8B8A8_UNORM : rtv_format_;
 
     {
         CriticalSectionGuard imgui_guard(imgui_lock_);
         ImGui::SetCurrentContext(imgui_ctx_);
+        if (imgui_format != imgui_rtv_format_) {
+            const HRESULT fmt_hr = bind_imgui_dx12(imgui_format);
+            if (FAILED(fmt_hr)) {
+                (void)command_list_->Close();
+                return fmt_hr;
+            }
+        }
         rebuild_custom_fonts();
 
         ImGui_ImplDX12_NewFrame();
@@ -4416,17 +4917,117 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
             draw_data->FramebufferScale = ImVec2(1.0f, 1.0f);
         }
 
-        ImGui_ImplDX12_RenderDrawData(draw_data, command_list_.Get());
-    }
+        const bool draw_hdr = hdr && draw_data != nullptr && draw_data->TotalVtxCount > 0;
+        if (draw_hdr) {
+            const HRESULT pipe_hr = ensure_hdr_pipeline(rtv_format_);
+            const HRESULT target_hr = SUCCEEDED(pipe_hr)
+                ? ensure_hdr_targets(target_w, target_h, back_desc_format)
+                : pipe_hr;
+            if (FAILED(target_hr)) {
+                (void)command_list_->Close();
+                return target_hr;
+            }
 
-    D3D12_RESOURCE_BARRIER to_present{};
-    to_present.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    to_present.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-    to_present.Transition.pResource = back_buffer;
-    to_present.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    to_present.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    to_present.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-    command_list_->ResourceBarrier(1u, &to_present);
+            D3D12_RESOURCE_BARRIER to_copy{};
+            to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_copy.Transition.pResource = back_buffer;
+            to_copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+            to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            command_list_->ResourceBarrier(1u, &to_copy);
+            command_list_->CopyResource(hdr_dst_copy_.Get(), back_buffer);
+
+            D3D12_RESOURCE_BARRIER after_copy[2]{};
+            after_copy[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            after_copy[0].Transition.pResource = back_buffer;
+            after_copy[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            after_copy[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            after_copy[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            after_copy[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            after_copy[1].Transition.pResource = hdr_dst_copy_.Get();
+            after_copy[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            after_copy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            after_copy[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            command_list_->ResourceBarrier(2u, after_copy);
+
+            const float clear_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            command_list_->OMSetRenderTargets(1u, &hdr_ui_rtv_, FALSE, nullptr);
+            command_list_->ClearRenderTargetView(hdr_ui_rtv_, clear_color, 0u, nullptr);
+            ID3D12DescriptorHeap* imgui_heaps[] = {srv_heap_.Get()};
+            command_list_->SetDescriptorHeaps(1u, imgui_heaps);
+            ImGui_ImplDX12_RenderDrawData(draw_data, command_list_.Get());
+
+            D3D12_RESOURCE_BARRIER ui_to_srv{};
+            ui_to_srv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            ui_to_srv.Transition.pResource = hdr_ui_target_.Get();
+            ui_to_srv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            ui_to_srv.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            ui_to_srv.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            command_list_->ResourceBarrier(1u, &ui_to_srv);
+
+            command_list_->OMSetRenderTargets(1u, &slot.rtv_handle, FALSE, nullptr);
+            D3D12_VIEWPORT viewport{};
+            viewport.Width = static_cast<float>(target_w);
+            viewport.Height = static_cast<float>(target_h);
+            viewport.MaxDepth = 1.0f;
+            D3D12_RECT scissor{0, 0, static_cast<LONG>(target_w), static_cast<LONG>(target_h)};
+            command_list_->RSSetViewports(1u, &viewport);
+            command_list_->RSSetScissorRects(1u, &scissor);
+            ID3D12DescriptorHeap* hdr_heaps[] = {hdr_srv_heap_.Get()};
+            command_list_->SetDescriptorHeaps(1u, hdr_heaps);
+            command_list_->SetGraphicsRootSignature(hdr_root_.Get());
+            command_list_->SetPipelineState(hdr_pso_.Get());
+            struct HdrPush {
+                float paper_white;
+                uint32_t mode;
+                float pad0;
+                float pad1;
+            } push{hdr_paper_nits_, hdr_mode == OverlayHdrMode::pq ? 1u : 0u, 0.0f, 0.0f};
+            command_list_->SetGraphicsRoot32BitConstants(0u, 4u, &push, 0u);
+            command_list_->SetGraphicsRootDescriptorTable(1u, hdr_ui_srv_);
+            command_list_->SetGraphicsRootDescriptorTable(2u, hdr_dst_srv_);
+            command_list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            command_list_->DrawInstanced(3u, 1u, 0u, 0u);
+
+            D3D12_RESOURCE_BARRIER restore[3]{};
+            restore[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            restore[0].Transition.pResource = hdr_ui_target_.Get();
+            restore[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            restore[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            restore[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            restore[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            restore[1].Transition.pResource = hdr_dst_copy_.Get();
+            restore[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            restore[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            restore[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            restore[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            restore[2].Transition.pResource = back_buffer;
+            restore[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            restore[2].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            restore[2].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+            command_list_->ResourceBarrier(3u, restore);
+        } else if (!hdr) {
+            D3D12_RESOURCE_BARRIER to_rt{};
+            to_rt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_rt.Transition.pResource = back_buffer;
+            to_rt.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_rt.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+            to_rt.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            command_list_->ResourceBarrier(1u, &to_rt);
+            command_list_->OMSetRenderTargets(1u, &slot.rtv_handle, FALSE, nullptr);
+            ID3D12DescriptorHeap* heaps[] = {srv_heap_.Get()};
+            command_list_->SetDescriptorHeaps(1u, heaps);
+            ImGui_ImplDX12_RenderDrawData(draw_data, command_list_.Get());
+
+            D3D12_RESOURCE_BARRIER to_present{};
+            to_present.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_present.Transition.pResource = back_buffer;
+            to_present.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_present.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            to_present.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+            command_list_->ResourceBarrier(1u, &to_present);
+        }
+    }
 
     hr = command_list_->Close();
     if (FAILED(hr))
@@ -4441,6 +5042,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         return hr;
 
     imgui_frame_fences_[imgui_slot] = signal_value;
+    command_list_fence_ = signal_value;
     ++imgui_render_index_;
     frames_rendered_.fetch_add(1u, std::memory_order_relaxed);
     return S_OK;
@@ -4514,6 +5116,7 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
     swap_chain_.Reset();
 
     next_fence_value_.store(0u, std::memory_order_release);
+    command_list_fence_ = 0u;
     rtv_descriptor_size_ = 0u;
     srv_descriptor_size_ = 0u;
     srv_used_mask_.reset();
@@ -4526,17 +5129,55 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
 
 void Dx12ImGuiOverlay::on_execute_command_lists(ID3D12CommandQueue* queue) noexcept
 {
-    if (queue == nullptr)
+    if (queue_latched_.load(std::memory_order_acquire) || queue == nullptr)
         return;
 
     if (target_command_queue_ != nullptr && target_command_queue_ != queue)
         return;
 
     const D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
-    if (desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+    const OverlayQueueSighting sighting = classify_overlay_queue_sighting(
+        static_cast<int>(desc.Type), false);
+    if (sighting == OverlayQueueSighting::ignore)
         return;
 
+    g_tls_direct_queue = queue;
+
+    const bool authoritative = present_queue_authoritative_;
+    const OverlayQueueUpdate update = classify_overlay_queue_update(
+        sighting, authoritative, observed_queue_.Get() == queue);
+    if (update == OverlayQueueUpdate::remember_provisional)
+        observed_queue_ = queue;
+}
+
+void Dx12ImGuiOverlay::note_resize_present_queue(IUnknown* const* present_queue) noexcept
+{
+    if (present_queue == nullptr || present_queue[0] == nullptr)
+        return;
+
+    ComPtr<ID3D12CommandQueue> queue;
+    if (FAILED(present_queue[0]->QueryInterface(IID_PPV_ARGS(&queue))) || !queue)
+        return;
+
+    const OverlayQueueSighting sighting = classify_overlay_queue_sighting(
+        static_cast<int>(queue->GetDesc().Type), true);
+    const bool same = observed_queue_.Get() == queue.Get();
+    const OverlayQueueUpdate update = classify_overlay_queue_update(
+        sighting, present_queue_authoritative_, same);
+    if (update != OverlayQueueUpdate::adopt_authoritative)
+        return;
+
+    present_queue_authoritative_ = true;
     observed_queue_ = queue;
+    g_tls_direct_queue = queue.Get();
+    queue_latched_.store(true, std::memory_order_release);
+    if (renderer_ready_.load(std::memory_order_acquire) && command_queue_.Get() != queue.Get())
+        queue_rebind_pending_.store(true, std::memory_order_release);
+
+    note_overlay_log_once(
+        queue_adopt_noted_,
+        "VISE: adopted the swapchain present queue from ResizeBuffers1 "
+        "(ignored a provisional direct queue)");
 }
 
 void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
@@ -4600,6 +5241,25 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
         device_lost_noted_.store(false, std::memory_order_release);
     }
 
+    if (!queue_latched_.load(std::memory_order_acquire) && !present_queue_authoritative_) {
+        ID3D12CommandQueue* prefer = g_tls_direct_queue;
+        if (prefer != nullptr && observed_queue_.Get() != prefer)
+            observed_queue_ = prefer;
+        if (prefer != nullptr && renderer_ready_.load(std::memory_order_acquire) &&
+            command_queue_.Get() != prefer)
+            queue_rebind_pending_.store(true, std::memory_order_release);
+    }
+
+    if (queue_rebind_pending_.load(std::memory_order_acquire) &&
+        renderer_ready_.load(std::memory_order_acquire)) {
+        note_overlay_log_once(
+            queue_adopt_noted_,
+            "VISE: overlay command queue did not match the swapchain present queue; "
+            "recreating the renderer so backbuffer barriers stay on the present queue");
+        shutdown_renderer();
+        queue_rebind_pending_.store(false, std::memory_order_release);
+    }
+
     if (!renderer_ready_.load(std::memory_order_acquire)) {
         ID3D12CommandQueue* queue = observed_queue_.Get();
         if (queue == nullptr)
@@ -4618,6 +5278,10 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
             handle_device_lost(init_hr);
         if (FAILED(init_hr))
             return;
+        if (!present_queue_authoritative_ && g_tls_direct_queue == command_queue_.Get())
+            queue_latched_.store(true, std::memory_order_release);
+        else if (present_queue_authoritative_)
+            queue_latched_.store(true, std::memory_order_release);
     }
 
     if (device_) {
@@ -4652,7 +5316,11 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
     if (buffers_need_recreate_)
         return;
 
-    if (visible_.load(std::memory_order_acquire) || has_hud_fn_.load(std::memory_order_acquire)) {
+    if (command_queue_ && observed_queue_ && command_queue_.Get() != observed_queue_.Get()) {
+        note_overlay_log_once(
+            queue_adopt_noted_,
+            "VISE: skipped overlay draw; command queue is not the swapchain present queue");
+    } else if (visible_.load(std::memory_order_acquire) || has_hud_fn_.load(std::memory_order_acquire)) {
         const HRESULT render_hr = render_imgui_frame();
         last_hr_.store(render_hr, std::memory_order_relaxed);
         if (is_dxgi_device_lost(render_hr))
@@ -4672,11 +5340,16 @@ void Dx12ImGuiOverlay::on_before_resize() noexcept
     if (!renderer_ready_.load(std::memory_order_acquire))
         return;
 
-    // DXGI requires all back-buffer references released before ResizeBuffers.
-    // The game synchronizes its queue for resize. Keep allocator fences intact.
+    // Drop our back-buffer references only after the overlay queue is idle.
+    // A frame-gen proxy queue is not the queue the game waits on, so a resize
+    // during the loading-menu transition would otherwise destroy resources
+    // still referenced by our command list and leave the swapchain black.
+    (void)wait_for_gpu();
     for (auto& slot : buffers_)
         slot.render_target.Reset();
     buffers_need_recreate_ = true;
+    command_list_fence_ = 0u;
+    imgui_frame_fences_.fill(0u);
 }
 
 void Dx12ImGuiOverlay::on_after_resize_succeeded() noexcept
@@ -4703,17 +5376,32 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
         }
     }
 
-    if ((message == WM_KEYDOWN || message == WM_KEYUP ||
+    const bool mouse = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+                       message == WM_RBUTTONDOWN || message == WM_RBUTTONUP ||
+                       message == WM_LBUTTONDBLCLK || message == WM_RBUTTONDBLCLK ||
+                       message == WM_MOUSEWHEEL;
+    if ((mouse || message == WM_KEYDOWN || message == WM_KEYUP ||
          message == WM_SYSKEYDOWN || message == WM_SYSKEYUP) &&
         has_key_fn_.load(std::memory_order_acquire)) {
+        InputFilter filter;
         KeyFn key_cb;
         std::function<bool(uint32_t)> blocked;
         {
             std::lock_guard<std::mutex> lock(config_mutex_);
             key_cb = key_fn_;
             blocked = key_blocked_;
+            filter = input_filter_;
         }
-        if (key_cb) {
+        // The HUD runs even when the overlay's ImGui windows are hidden.
+        if (mouse) {
+            const bool left = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+                              message == WM_LBUTTONDBLCLK;
+            const bool pressed = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN;
+            if (filter && (message == WM_MOUSEWHEEL
+                               ? filter(0, false, GET_WHEEL_DELTA_WPARAM(wparam))
+                               : filter(left ? VK_LBUTTON : VK_RBUTTON, pressed, 0)))
+                return 1;
+        } else if (key_cb) {
             const bool down = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN);
             uint32_t mods = VISE_KEY_MOD_NONE;
             if ((::GetKeyState(VK_SHIFT) & 0x8000) != 0)
@@ -4724,10 +5412,13 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
                 mods |= VISE_KEY_MOD_ALT;
             if (down && (lparam & (static_cast<LPARAM>(1) << 30)) != 0)
                 mods |= VISE_KEY_MOD_REPEAT;
-            key_cb(static_cast<uint32_t>(wparam), down, mods);
+            const auto vk = static_cast<uint32_t>(wparam);
+            if (filter && filter(vk, down && !(mods & VISE_KEY_MOD_REPEAT), 0))
+                return 1;
+            key_cb(vk, down, mods);
+            if (blocked && blocked(vk))
+                return 1;
         }
-        if (blocked && blocked(static_cast<uint32_t>(wparam)))
-            return 1;
     }
 
     if (swallow_keys_.load(std::memory_order_acquire)) {
@@ -4889,7 +5580,7 @@ void WINAPI Dx12ImGuiOverlay::detour_execute_command_lists(
             g_active_overlay->execute_lists_calls_.fetch_add(1u, std::memory_order_relaxed);
         if (kind == Dx12PresentEntry::outermost && !g_in_overlay_internal && g_active_overlay &&
             !g_overlay_active_detours && !g_overlay_resizing &&
-            !g_active_overlay->renderer_ready_.load(std::memory_order_acquire)) {
+            !g_active_overlay->queue_latched_.load(std::memory_order_acquire)) {
             active = g_active_overlay;
             ++g_overlay_active_detours;
             g_overlay_detour_tid = GetCurrentThreadId();
@@ -5053,6 +5744,7 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers1(IDXGISwapChain3* swap_ch
     if (!original)
         return E_UNEXPECTED;
     if (active) {
+        active->note_resize_present_queue(present_queue);
         active->on_before_resize();
         SrwExclusiveLock lock(g_overlay_hook_lock);
         --g_overlay_active_detours;

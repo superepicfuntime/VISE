@@ -1,3 +1,4 @@
+#include "../../scarlett_image.hpp"
 #include "addon_index.hpp"
 #include "hid_gamepad.hpp"
 #include "vehicle_spawn_timing.hpp"
@@ -79,6 +80,47 @@ void check(bool cond, const char* expr, int line) {
 }
 
 #define CHECK(expr) check(static_cast<bool>(expr), #expr, __LINE__)
+
+void test_scarlett_image_cache() {
+    using namespace vise::scarlett;
+    constexpr uintptr_t base = 0x140000000ull;
+    constexpr uint32_t timestamp = 0x6AF783D4u;
+    constexpr uint64_t patched = 188571648u;
+    ImageCache cache;
+    unsigned walks = 0;
+    unsigned checks = 0;
+    Image mapped{};
+    const auto lookup = [&](uint64_t ms) {
+        return cache.resolve(ms, [&] { ++walks; return mapped; },
+                             [&](Image) { ++checks; return mapped.base != 0; });
+    };
+    cache.set_host(base, 0x0B06D000u, timestamp);
+    CHECK(lookup(0).base == base);
+    cache.set_host(base, patched, timestamp);
+    const auto image = lookup(60000);
+    CHECK(image.base == base && image.size == patched);
+    CHECK(image.contains(patched - 8u, 8u));
+    CHECK(!image.contains(patched - 7u, 8u));
+    CHECK(!image.contains(patched));
+    CHECK(walks == 0 && checks == 0);
+    CHECK(checked_image(base, patched, timestamp + 1u).base == 0);
+    CHECK(checked_image(base, 4096u, timestamp).base == 0);
+    CHECK(checked_image(UINT64_MAX, patched, timestamp).base == 0);
+
+    cache.set_host(0, 0, 0);
+    CHECK(lookup(0).base == 0 && lookup(600000).base == 0);
+    CHECK(walks == 1 && checks == 0);
+    cache.set_host(base, patched, timestamp);
+    CHECK(lookup(700000).base == base && walks == 1);
+
+    cache.set_host(0, 0, 0);
+    mapped = checked_image(base, patched, timestamp);
+    CHECK(lookup(0).base == base && lookup(100).size == patched);
+    CHECK(lookup(5000).base == base && checks == 1);
+    mapped = {};
+    CHECK(lookup(10000).base == 0 && lookup(20000).base == 0);
+    CHECK(walks == 2 && checks == 2);
+}
 
 void test_core_attribute_writes_and_restore() {
     using namespace vise_menu;
@@ -3313,10 +3355,54 @@ void test_menu_i18n_and_settings_language() {
     CHECK(reloaded.data().ui.show_perf_hud);
 }
 
+void test_menu_i18n_file_size_limit() {
+    ScopedTempDir tmp("i18n_size");
+    const auto file = tmp.path / "ru.json";
+    std::string json = "{\n";
+    for (unsigned i = 0; i < 6000u; ++i) {
+        json += "  \"Label " + std::to_string(i) + "\": \"Настройки пользовательского интерфейса игры\",\n";
+    }
+    json += "  \"Settings\": \"Настройки\"\n}\n";
+    CHECK(json.size() > 512u * 1024u);
+    CHECK(std::ofstream(file, std::ios::binary) << json);
+    vise_menu::MenuI18n i18n(tmp.path);
+    CHECK(i18n.take_load_warnings().empty());
+    CHECK(i18n.set_language("ru"));
+    CHECK(i18n.translate("Settings") == "Настройки");
+
+    constexpr std::size_t limit = 4u * 1024u * 1024u;
+    json.resize(limit, ' ');
+    CHECK(std::ofstream(file, std::ios::binary) << json);
+    i18n.refresh_locales();
+    CHECK(i18n.take_load_warnings().empty());
+    CHECK(i18n.translate("Settings") == "Настройки");
+
+    CHECK(std::ofstream(file, std::ios::binary | std::ios::app) << ' ');
+    i18n.refresh_locales();
+    CHECK(i18n.language() == "en");
+    CHECK(!i18n.set_language("ru"));
+    CHECK(i18n.translate("Settings") == "Settings");
+    const auto oversized = i18n.take_load_warnings();
+    CHECK(oversized.size() == 1u && oversized.front().find("ru.json") != std::string::npos &&
+          oversized.front().find("4194304") != std::string::npos);
+
+    CHECK(std::ofstream(file, std::ios::binary) << "{");
+    vise_menu::MenuI18n malformed(tmp.path);
+    CHECK(!malformed.set_language("ru"));
+    const auto invalid = malformed.take_load_warnings();
+    CHECK(invalid.size() == 1u && invalid.front().find("ru.json") != std::string::npos &&
+          invalid.front().find("JSON") != std::string::npos);
+    CHECK(malformed.take_load_warnings().empty());
+}
+
 void test_menu_i18n_review_regressions() {
     using vise_menu::MenuI18n;
 
     ScopedTempDir tmp("i18n_review");
+    {
+        std::ofstream ko(tmp.path / "ko-KR.json", std::ios::binary);
+        ko << R"json({"Settings":"Custom"})json";
+    }
     {
         std::ofstream zh(tmp.path / "zh-CN.json", std::ios::binary);
         zh << R"json({
@@ -3327,6 +3413,15 @@ void test_menu_i18n_review_regressions() {
         })json";
     }
     MenuI18n i18n(tmp.path);
+    CHECK(i18n.set_language("ko-KR"));
+    CHECK(i18n.active_language_needs_cjk());
+    const auto corpus = i18n.collect_active_utf8_corpus();
+    for (const auto* warning : {"NPC disguise active. Restore your original protagonist before saving.",
+                                "Story save submitted while disguised. Restore your protagonist before saving again."}) {
+        const auto text = i18n.translate_builtin(warning);
+        CHECK(text != warning);
+        CHECK(corpus.find(text) != std::string::npos);
+    }
     CHECK(i18n.set_language("zh-CN"));
 
     // Exact overrides are returned verbatim; no identifier rewriting.
@@ -3448,13 +3543,14 @@ void test_community_locale_packs() {
         bool require_cyrillic;
         bool require_cjk;
     };
-    static constexpr std::array<PackExpect, 7> kPacks = {{
+    static constexpr std::array<PackExpect, 8> kPacks = {{
         {"es",    "es.json",    "Español",        false, false},
         {"pt-BR", "pt-BR.json", "Português (BR)", false, false},
         {"de",    "de.json",    "Deutsch",        false, false},
         {"fr",    "fr.json",    "Français",       false, false},
         {"ru",    "ru.json",    "Русский",        true,  false},
         {"tr",    "tr.json",    "Türkçe",         false, false},
+        {"ko-KR", "ko-KR.json", "한국어",         false, true},
         {"zh-TW", "zh-TW.json", "繁體中文",       false, true},
     }};
 
@@ -3527,10 +3623,10 @@ void test_community_locale_packs() {
         }
     }
 
-    // Load all 7 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
+    // Load all 8 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
     MenuI18n i18n(locales_dir);
     const auto avail = i18n.available_locales();
-    CHECK(avail.size() >= 9u); // en, zh-CN, de, es, fr, pt-BR, ru, tr, zh-TW
+    CHECK(avail.size() >= 10u); // en, zh-CN, de, es, fr, ko-KR, pt-BR, ru, tr, zh-TW
     for (const auto& pack : kPacks) {
         CHECK(i18n.set_language(pack.code));
         CHECK(i18n.language() == pack.code);
@@ -3544,6 +3640,39 @@ void test_community_locale_packs() {
         // range for all of them (see active_language_needs_cjk).
         CHECK(i18n.active_language_needs_cjk());
     }
+
+    CHECK(i18n.set_language("ko-KR"));
+    CHECK(i18n.translate("MAIN MENU") == "메인 메뉴");
+    CHECK(i18n.translate("Apply loadout 'Night' | Vehicle: Bravado Banshee (Right/F7/X: Delete)") ==
+          "장비 세트 적용 'Night' | 차량: Bravado Banshee (오른쪽/F7/X: 삭제)");
+    CHECK(i18n.translate("Apply loadout 'A | Plate: B' | Plate: ABC | Paint: Red | Teleports to saved spot (Right/F7/X: Delete)") ==
+          "장비 세트 적용 'A | Plate: B' | 번호판: ABC | 도색: Red | 저장한 위치로 순간이동 (오른쪽/F7/X: 삭제)");
+    CHECK(i18n.translate("Apply loadout 'Joe's Ride' | Vehicle: Banshee | Plate: ABC' (Right/F7/X: Delete)") ==
+          "장비 세트 적용 'Joe's Ride' | 차량: Banshee | 번호판: ABC' (오른쪽/F7/X: 삭제)");
+    CHECK(i18n.translate("Apply loadout 'Night' | Plate: ABC' | Paint: Red (Right/F7/X: Delete)") ==
+          "장비 세트 적용 'Night' | 번호판: ABC' | 도색: Red (오른쪽/F7/X: 삭제)");
+    CHECK(i18n.translate("Apply loadout 'Night' (Right/F7/X: Delete)") ==
+          "장비 세트 적용 'Night' (오른쪽/F7/X: 삭제)");
+    CHECK(i18n.translate("model_id | FILTER: Banshee") == "model_id | 필터: Banshee");
+    CHECK(i18n.translate("Vehicle Menu") == "차량 메뉴");
+    CHECK(i18n.translate("Wardrobe") == "옷장");
+    CHECK(i18n.translate("World Chaos") == "도시 대혼란");
+    CHECK(i18n.translate("dog | Enter to spawn 'Dog' as bodyguard [0x01].") ==
+          "dog | Enter 키로 경호원 소환: 'Dog' [0x01].");
+    CHECK(i18n.translate("Enter: Play | Right/F7/X: Toggle Favorite | Key: dance") ==
+          "Enter: 재생 | 오른쪽/F7/X: 즐겨찾기 전환 | 키: dance");
+    CHECK(i18n.translate("Animals | Enter to morph [0x1234].") == "동물 | Enter 키로 변신 [0x1234].");
+    CHECK(i18n.translate("model_id | Choose a factory preset.") == "model_id | 출고 사양을 선택합니다.");
+    CHECK(i18n.translate("Vice City \u2014 (1, 2, 3) [0x1234] via safe ground-sweep teleport.") ==
+          "바이스 시티 (1, 2, 3) [0x1234] 안전한 지면을 찾아 순간이동합니다.");
+    CHECK(i18n.translate("Animal Controls") == "동물 조작");
+    CHECK(i18n.translate("Outdated VISE Watermark") == "새 버전 알림 표시");
+    CHECK(i18n.translate("FILTER: Banshee") == "필터: Banshee");
+    CHECK(i18n.translate("Recently Spawned Vehicles (3)") == "최근 소환한 차량 (3)");
+    CHECK(i18n.translate_builtin("NPC disguise active. Restore your original protagonist before saving.") ==
+          "NPC로 변신 중입니다. 저장하기 전에 원래 주인공을 복원하세요.");
+    CHECK(i18n.translate_builtin("Story save submitted while disguised. Restore your protagonist before saving again.") ==
+          "NPC로 변신한 상태에서 저장을 요청했습니다. 다시 저장하기 전에 주인공을 복원하세요.");
 
     // zh-TW ships Traditional forms, so it must not collide with the built-in
     // Simplified catalog even though both are Chinese.
@@ -3758,11 +3887,18 @@ void test_sdl3_gamepad_and_playstation_logic() {
     CHECK(merge_gamepad_snapshots(ps5, xbox, GamepadBackend::XInput).kind == GamepadKind::DualSense);
     ps5.buttons = 0u;
 
-    // 4. GamepadSnapshot -> Menu navigation actions (L1+D-Pad Right, Left Stick, Cross/Circle/L1/R1/Square/Triangle).
+    // 4. GamepadSnapshot -> Menu navigation actions (configured combo, Left Stick, Cross/Circle/L1/R1/Square/Triangle).
     GamepadNavPoller nav{};
-    // L1 + D-Pad Right opens menu even with default combo (0 = R1+Left), without leaking right or page_up.
+    // L1 + D-Pad Right must NOT open menu when a different combo is configured (#415).
     ps5.buttons = kPadBtnL1 | kPadBtnDpadRight;
-    auto act = nav.poll_snapshot(ps5, /*menu_open=*/false, true, static_cast<int>(GamepadCombo::RbDpadLeft), 100);
+    auto act = nav.poll_snapshot(ps5, /*menu_open=*/false, true, static_cast<int>(GamepadCombo::RbDpadLeft), 90);
+    CHECK(!act.toggle);
+
+    // L1 + D-Pad Right opens menu when LbDpadRight is configured, without leaking right or page_up.
+    ps5.buttons = 0u;
+    (void)nav.poll_snapshot(ps5, false, true, static_cast<int>(GamepadCombo::LbDpadRight), 95);
+    ps5.buttons = kPadBtnL1 | kPadBtnDpadRight;
+    act = nav.poll_snapshot(ps5, /*menu_open=*/false, true, static_cast<int>(GamepadCombo::LbDpadRight), 100);
     CHECK(act.toggle && !act.right && !act.page_up);
 
     // Release chord cleanly.
@@ -4305,6 +4441,18 @@ void test_row_key_bindings_portable() {
         live.foreground = true;
         live.natives_ready = true;
         RowBindingPoller poller{};
+
+        {
+            auto paused = live;
+            paused.natives_ready = false;
+            paused.allow_resume = true;
+            auto bindings = b;
+            bindings[0].row_id = make_row_id("misc", "Pause Game");
+            keys[0x78] = keys[0x7A] = true; // Resume and an unrelated on-foot action.
+            const auto result = poller.poll(bindings, paused, down);
+            CHECK(result.fired.size() == 1u && result.fired[0] == 0u);
+            keys[0x78] = keys[0x7A] = false;
+        }
 
         CHECK(poller.poll(b, live, down).fired.empty());
         keys[0x78] = true;                                   // F9 down
@@ -6215,6 +6363,7 @@ void test_animal_controls_logic() {
 } // namespace
 
 int main() {
+    test_scarlett_image_cache();
     test_core_attribute_writes_and_restore();
     {
         ScopedTempDir fixture("addon_profiles");
@@ -6267,6 +6416,7 @@ int main() {
     test_plugin_menu_json_bridge_hardening();
     test_vehicle_handling_and_stance();
     test_menu_i18n_and_settings_language();
+    test_menu_i18n_file_size_limit();
     test_menu_i18n_review_regressions();
     test_menu_i18n_prefix_fallback();
     test_community_locale_packs();

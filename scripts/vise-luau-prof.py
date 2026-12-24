@@ -144,6 +144,11 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534547505331",
         "signature": "i32,u32,u32,v3,h->i32",
     },
+    "VISE::_START_GPS_ROUTE_TO_BLIP": {
+        "name": "VISE::_START_GPS_ROUTE_TO_BLIP",
+        "hash": "0x5649534547505332",
+        "signature": "i32,u32,u32,i32->i32",
+    },
     "VISE::_SET_ENTITY_CAN_BREAK": {
         "name": "VISE::_SET_ENTITY_CAN_BREAK",
         "hash": "0x5649534546524731",
@@ -297,6 +302,11 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534549505245",
         "signature": "u64,u64->i32",  # item, template -> register before the next save load
     },
+    "VISE::_ITEM_OWN_KIT": {
+        "name": "VISE::_ITEM_OWN_KIT",
+        "hash": "0x56495345494B4954",
+        "signature": "u64->i32",  # item: its own clothing kit, not the template's
+    },
     "VISE::_WARDROBE_SLOT_OF": {
         "name": "VISE::_WARDROBE_SLOT_OF",
         "hash": "0x5649534557534C54",
@@ -322,6 +332,16 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x56495345494E414D",
         "signature": "u64,buf->i32",  # item, words
     },
+    "VISE::_ITEM_COST_SET": {
+        "name": "VISE::_ITEM_COST_SET",
+        "hash": "0x5649534549435354",
+        "signature": "u64,u64,u64->i32",
+    },
+    "VISE::_ITEM_COST_CLEAR": {
+        "name": "VISE::_ITEM_COST_CLEAR",
+        "hash": "0x564953454943434C",
+        "signature": "u64->i32",
+    },
     "VISE::_STORE_ITEM_ADD": {
         "name": "VISE::_STORE_ITEM_ADD",
         "hash": "0x5649534553544941",
@@ -346,6 +366,16 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "name": "VISE::_STORE_KIT_LOADED",
         "hash": "0x56495345534B4954",
         "signature": "u64->i32",  # 1 when the item's clothing kit is loaded
+    },
+    "VISE::_STORE_ITEM_SHOW": {
+        "name": "VISE::_STORE_ITEM_SHOW",
+        "hash": "0x5649534553545348",
+        "signature": "u64,u64->i32",  # item, 1 show / 0 hide in the store lists
+    },
+    "VISE::_GAME_MEMORY": {
+        "name": "VISE::_GAME_MEMORY",
+        "hash": "0x564953454D454D47",
+        "signature": "->i32",  # MB of the game's main memory still free
     },
     "VISE::_STORE_RACKS_WATCH": {
         "name": "VISE::_STORE_RACKS_WATCH",
@@ -985,7 +1015,7 @@ def _collect_local_constants(tokens: Sequence[Token]) -> dict[str, str]:
                         elif tok.kind == "NUMBER" and HEX64_RE.fullmatch(tok.value.replace("_", "")):
                             consts[var_name] = tok.value.replace("_", "")
                         elif (
-                            val_idx + 6 < n
+                            val_idx + 7 < n
                             and tokens[val_idx].value == "vise"
                             and tokens[val_idx + 1].value == "."
                             and tokens[val_idx + 2].value == "native"
@@ -993,8 +1023,11 @@ def _collect_local_constants(tokens: Sequence[Token]) -> dict[str, str]:
                             and tokens[val_idx + 4].value == "resolve"
                             and tokens[val_idx + 5].value == "("
                             and tokens[val_idx + 6].kind in ("STRING", "NUMBER")
+                            and tokens[val_idx + 7].value == ")"
                         ):
-                            consts[var_name] = tokens[val_idx + 6].value.replace("_", "")
+                            arg = tokens[val_idx + 6]
+                            # The underscores of a number are separators, those of a name belong to it.
+                            consts[var_name] = arg.value if arg.kind == "STRING" else arg.value.replace("_", "")
         i += 1
     return consts
 

@@ -303,7 +303,9 @@ void set_cursor_hidden(HWND hwnd, bool hide) noexcept
 // ---- Background-safe title screen detection & skip injection ----------------
 
 constexpr int kTitleRgb[3] = {32, 32, 44};
-constexpr int kTitleTol = 8;
+constexpr int kTitleTol = 16;
+constexpr int kTitleBlueTol = 18;
+constexpr uint32_t kTitleMinHits = 6u;
 constexpr uint64_t kTitleFlatMs = 1000;
 constexpr uint64_t kTitleRetryMs = 1500;
 constexpr uint32_t kTitleMaxTries = 12;
@@ -431,12 +433,20 @@ bool ensure_pad_hook() noexcept
 
 bool pixel_matches_title(int r, int g, int b) noexcept
 {
-    return std::abs(r - kTitleRgb[0]) <= kTitleTol && std::abs(g - kTitleRgb[1]) <= kTitleTol &&
-           std::abs(b - kTitleRgb[2]) <= kTitleTol;
+    // Require a clear blue bias before either branch so neutral grey frames
+    // (e.g. RGB(32, 32, 32)) are always rejected.
+    if (b < r + 4 || b < g + 4)
+        return false;
+    const bool near_sdr = std::abs(r - kTitleRgb[0]) <= kTitleTol &&
+                          std::abs(g - kTitleRgb[1]) <= kTitleTol &&
+                          std::abs(b - kTitleRgb[2]) <= kTitleBlueTol;
+    const bool dark_slate = r >= 12 && r <= 72 && std::abs(r - g) <= 10 && b <= 96;
+    return near_sdr || dark_slate;
 }
 
-// Samples the game's client area even when occluded/unfocused via PrintWindow(PW_RENDERFULLCONTENT),
-// falling back to desktop GetDC when focused if PrintWindow returns blank.
+// Samples a 3x3 interior grid (inset away from corner overlays/perf HUDs and the
+// bottom prompt bar) via PrintWindow(PW_RENDERFULLCONTENT), falling back to desktop
+// GetDC when focused if PrintWindow returns blank.
 bool sample_title_screen_bg(HWND hwnd, bool focused) noexcept
 {
     RECT rc{};
@@ -445,6 +455,16 @@ bool sample_title_screen_bg(HWND hwnd, bool focused) noexcept
 
     const int w = rc.right - rc.left;
     const int h = rc.bottom - rc.top;
+    const int xs[3] = {
+        std::clamp(w * 12 / 100, 10, w - 1),
+        std::clamp(w / 2, 10, w - 1),
+        std::clamp(w * 88 / 100, 10, w - 1),
+    };
+    const int ys[3] = {
+        std::clamp(h * 14 / 100, 10, h - 1),
+        std::clamp(h * 46 / 100, 10, h - 1),
+        std::clamp(h * 78 / 100, 10, h - 1),
+    };
 
     HDC screen_dc = GetDC(nullptr);
     if (!screen_dc)
@@ -468,13 +488,13 @@ bool sample_title_screen_bg(HWND hwnd, bool focused) noexcept
                 const auto* px = static_cast<const uint8_t*>(bits);
                 uint32_t hits = 0;
                 for (int i = 0; i < 9; ++i) {
-                    const int x = std::clamp((i % 3) * (w - 20) / 2 + 10, 0, w - 1);
-                    const int y = std::clamp((i / 3) * (h - 140) / 2 + 10, 0, h - 1);
+                    const int x = xs[i % 3];
+                    const int y = ys[i / 3];
                     const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
                     if (pixel_matches_title(px[off + 2], px[off + 1], px[off + 0]))
                         ++hits;
                 }
-                matched = hits >= 7u;
+                matched = hits >= kTitleMinHits;
             }
             SelectObject(mem_dc, prev);
         }
@@ -488,8 +508,8 @@ bool sample_title_screen_bg(HWND hwnd, bool focused) noexcept
         if (ClientToScreen(hwnd, &origin)) {
             uint32_t hits = 0;
             for (int i = 0; i < 9; ++i) {
-                const int x = origin.x + (i % 3) * (w - 20) / 2 + 10;
-                const int y = origin.y + (i / 3) * (h - 140) / 2 + 10;
+                const int x = origin.x + xs[i % 3];
+                const int y = origin.y + ys[i / 3];
                 const COLORREF c = GetPixel(screen_dc, x, y);
                 if (c != CLR_INVALID &&
                     pixel_matches_title(static_cast<int>(c & 0xFF), static_cast<int>((c >> 8) & 0xFF),
@@ -497,7 +517,7 @@ bool sample_title_screen_bg(HWND hwnd, bool focused) noexcept
                     ++hits;
                 }
             }
-            matched = hits >= 7u;
+            matched = hits >= kTitleMinHits;
         }
     }
 
@@ -522,7 +542,7 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
         return;
     if (thread_.joinable())
         return;
-    hide_cursor_ = hide_cursor;
+    hide_cursor_.store(hide_cursor, std::memory_order_release);
     auto_skip_intro_ = auto_skip_intro;
     log_fn_ = log_fn;
     log_user_ = log_user;
@@ -537,8 +557,13 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
         log_msg("qol: worker started");
 
         PadReader pad;
-        if (hide_cursor_)
+        bool pad_loaded = false;
+        bool cursor_was_enabled = false;
+        if (hide_cursor_.load(std::memory_order_acquire)) {
             pad.load();
+            pad_loaded = true;
+            cursor_was_enabled = true;
+        }
 
         bool init_input = false;
         DWORD last_kbm_time = 0;
@@ -566,7 +591,13 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                 if (window_since == 0)
                     window_since = now;
 
-                if (hide_cursor_) {
+                const bool want_hide = hide_cursor_.load(std::memory_order_acquire);
+                if (want_hide) {
+                    if (!pad_loaded) {
+                        pad.load();
+                        pad_loaded = true;
+                    }
+                    cursor_was_enabled = true;
                     ensure_cursor_hook(hwnd);
                     LASTINPUTINFO li{};
                     li.cbSize = sizeof(li);
@@ -630,8 +661,13 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
                     }
                 }
 
-                if (hide_cursor_)
+                if (want_hide) {
                     set_cursor_hidden(hwnd, pad_active);
+                } else if (cursor_was_enabled) {
+                    set_cursor_hidden(hwnd, false);
+                    if (!g_cursor_refresh_pending.load(std::memory_order_acquire))
+                        cursor_was_enabled = false;
+                }
             }
 
             std::this_thread::sleep_for(std::chrono::milliseconds(33));
@@ -640,6 +676,11 @@ void QolWorker::start(bool hide_cursor, bool auto_skip_intro, LogFn log_fn, void
         g_inject_pad_buttons.store(0u, std::memory_order_release);
         uninstall_cursor_hook();
     });
+}
+
+void QolWorker::set_hide_cursor(bool enabled) noexcept
+{
+    hide_cursor_.store(enabled, std::memory_order_release);
 }
 
 void QolWorker::notify_gameplay_started() noexcept
@@ -662,6 +703,7 @@ void QolWorker::stop() noexcept
 
 namespace vise::core {
 void QolWorker::start(bool, bool, LogFn, void*) {}
+void QolWorker::set_hide_cursor(bool) noexcept {}
 void QolWorker::notify_gameplay_started() noexcept {}
 void QolWorker::stop() noexcept {}
 } // namespace vise::core

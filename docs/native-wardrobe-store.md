@@ -7,6 +7,8 @@ game's own clothing store menu (opened at a rack or from the store counter). The
 uses them is Purchasable & Wearable Gloves, which puts gloves in **Wardrobe > Accessories > Gloves**
 and sells them in clothing stores.
 
+For a custom shop selling vehicles, homes or other items, see [Item prices](#item-prices).
+
 Code: `core/src/native_items.cpp`, `core/src/native_store.cpp`, `core/src/native_counter.cpp`
 (headers in `core/include/vise/` describe every native in detail). Reverse-engineering notes:
 [re-notes-wardrobe-sections.md](re-notes-wardrobe-sections.md),
@@ -21,7 +23,9 @@ Code: `core/src/native_items.cpp`, `core/src/native_store.cpp`, `core/src/native
 - **The game may save what mods add.** An item given with `_WARDROBE_GRANT` is a real wardrobe
   item, so the game writes it into the save. `_ITEM_INFO_PRELOAD` lists such items in
   `vise_item_preload.txt` (next to `vise_core.dll`) so they are known again before the next
-  save loads; without that, the game's loader drops saved items it has no record for.
+  save loads; without that, the game drops saved items it has no record for. A listed item is
+  registered the first time the game asks for it, and `vise.log` then says
+  `VISE item preload <item> from <template> registered`.
 - **Game build 1.0.2.1 only.** Every function these natives call or hook is checked byte for byte
   at start-up. On any other build, or if a byte differs, the natives are not offered and
   `vise.log` says which group was left out. Mods then see the natives as missing and can fall back.
@@ -31,12 +35,17 @@ Code: `core/src/native_items.cpp`, `core/src/native_store.cpp`, `core/src/native
 - **Tables are copied, never edited in place.** Sorted game tables and item set arrays get a new
   array with the added entry; the pointer is published before the count and the old array is
   left alone, since the game may still hold it. New memory is never freed.
+- **Item UI data goes in together.** The UI table has about 22,400 entries, so one copy is about
+  1 MB. New items and names are gathered and put in with one copy about four times a second; an
+  item's menu name and icon can therefore appear up to a quarter second after `_ITEM_INFO_ADD` or
+  `_ITEM_SET_NAME` returns. `vise.log` shows each copy and the game memory left.
+- **Changing a custom price** edits only the amount in the cash pair VISE allocated for it.
 
 When the natives are there, `vise.log` says at start-up:
 
 ```text
 VISE::_ITEM_INFO_ADD / _WARDROBE_GRANT / _WARDROBE_SLOT_OF / _ITEM_SET_ADD_LIKE / _ITEM_SET_ADD_SECTION / _TEXT_SET / _ITEM_SET_NAME ready
-VISE::_STORE_ITEM_ADD / _ITEM_SET_ADD_TO_NODE / _STORE_ITEM_INFO ready
+VISE::_ITEM_COST_SET / _ITEM_COST_CLEAR / _STORE_ITEM_ADD / _ITEM_SET_ADD_TO_NODE / _STORE_ITEM_INFO ready
 VISE::_STORE_RACKS_WATCH / _STORE_COUNTER_OPEN ready
 ```
 
@@ -69,6 +78,7 @@ buffer holding NUL-terminated UTF-8 text (1 to 255 bytes, no control characters)
 |---|---|---|---|
 | `VISE::_ITEM_INFO_ADD` | `0x5649534549494144` | `u64 item, u64 template -> i32` | `1` the item has a record (cloned from the template, with its UI data and tint entries), `0` refused |
 | `VISE::_ITEM_INFO_PRELOAD` | `0x5649534549505245` | `u64 item, u64 template -> i32` | lists the item for registration before the save loads from the next game start (`template` `0` takes it off); `1` done, `0` file not written, `-1` not ready |
+| `VISE::_ITEM_OWN_KIT` | `0x56495345494B4954` | `u64 item -> i32` | the item wears its own clothing kit, not the template's, even while that kit isn't loaded yet (clothes from another character's outfit); kept for the next game start when the item is on the preload list; `1` done, `0` not an `_ITEM_INFO_ADD` item, `-1` not ready |
 | `VISE::_WARDROBE_SLOT_OF` | `0x5649534557534C54` | `u64 item -> u32` | slot hash of an owned wardrobe item with that hash, `0` when none |
 | `VISE::_WARDROBE_GRANT` | `0x5649534557475254` | `u64 item, u64 slot, u64 mode -> i32` | puts the item in the player's wardrobe (`mode`: pass `1`); `0` added, `1` already owned, negative refused |
 | `VISE::_WARDROBE_GRANT_V` | `0x5649534557475256` | `u64 item, u64 slot, u64 mode, u64 variant -> i32` | the same, with the item's saved variant |
@@ -87,12 +97,46 @@ GUID `{0x8000000000000000, 0x56495345_<hash>}`, the same every time for one item
 | `VISE::_ITEM_SET_ADD_SECTION` | `0x5649534553414453` | `u64 parent_key, u64 new_key, u64 template_key, u64 item -> i32` | under every node `parent_key`, a copy of section `template_key` keyed `new_key` holding only the item; sections made, `-1` / `-2` as above |
 | `VISE::_ITEM_SET_ADD_TO_NODE` | `0x564953455341544E` | `u64 node_key, u64 item -> i32` | appends the item to every list keyed `node_key`; lists changed, `-1` / `-2` as above |
 
+### Buying
+
+The purchase transaction checks the unlock table itself (`0x02EC3CA0`), not through the
+`UNLOCK_IS_*` natives. Mod items have no unlock record, so without an answer there a purchase fails
+with `0xB1362542`. `_ITEM_INFO_ADD` hooks the check and answers yes for registered items only.
+
 ### Text
 
 | Native | Hash | Signature | Returns |
 |---|---|---|---|
-| `VISE::_TEXT_SET` | `0x5649534554585354` | `u64 text_hash, buf words -> i32` | every plain text lookup of `text_hash` answers the words (new or existing hashes); `1` set |
+| `VISE::_TEXT_SET` | `0x5649534554585354` | `u64 text_hash, buf words -> i32` | every text lookup of `text_hash`, plain and LocalizedText (menu titles), answers the words (new or existing hashes); `1` set |
 | `VISE::_ITEM_SET_NAME` | `0x56495345494E414D` | `u64 item, buf words -> i32` | names an `_ITEM_INFO_ADD` item (its UI name labels point at `joaat("vise_item_<8 hex>")`); `1` done, `-3` item not added, `-4` text hook refused |
+
+### Item prices
+
+| Native | Hash | Signature | Returns |
+|---|---|---|---|
+| `VISE::_ITEM_COST_SET` | `0x5649534549435354` | `u64 item_hash, u64 cash_price, u64 template_hash -> i32` | `1` priced now, `2` queued until the table loads, `4` cost reader or allocator unavailable, negative refused or faulted |
+| `VISE::_ITEM_COST_CLEAR` | `0x564953454943434C` | `u64 item_hash -> i32` | `1` restored, removed or cancelled, `0` no custom cost, negative invalid, not ready or faulted |
+
+A vehicle or property shop can supply the acquire cost used by the game's purchase checks.
+Neither call requires `_ITEM_INFO_ADD` or adds a clothing store listing. The shop still
+needs to issue the purchase request. Wait for a result of `1` before buying.
+
+```luau
+local result = vise.native.call("VISE::_ITEM_COST_SET", "u64,u64,u64->i32", vehicleHash, 25000, 0)
+-- Later, when the shop withdraws its price
+local cleared = vise.native.call("VISE::_ITEM_COST_CLEAR", "u64->i32", vehicleHash)
+```
+
+Use a nonzero item hash and a price from 0 through 10,000,000 dollars. The game uses
+the low 32 bits of each hash. A new price copies the first variant of the template
+when it charges only cash and has no unlock requirements. Pass zero or an unsuitable
+template to use the first eligible record. Repeated calls update the amount in place.
+VISE retries queued prices and reapplies them after a table reload, at most once a second.
+
+An explicit price takes precedence over `_STORE_ITEM_ADD` for the same hash in either
+call order. Clearing it restores the current table's original 0x28-byte record. If
+there was no stock record, the latest clothing store price resumes or the added
+record is removed. Clearing a queued price cancels the retry.
 
 ### Clothing store
 
@@ -104,6 +148,7 @@ GUID `{0x8000000000000000, 0x56495345_<hash>}`, the same every time for one item
 | `VISE::_STORE_COUNTER_OPEN` | `0x56495345434E5452` | `f32 x, f32 y, f32 z, f32 max_dist -> i32` | opens the store menu of the nearest rack holding the running `_STORE_OPEN_SECTION` copies, as the game's own rack does; `1` sent, `0` no rack in reach, `-1` not ready, `-2` fault, `-4` no redirect running |
 | `VISE::_STORE_ITEM_INFO` | `0x5649534553544946` | `u64 item -> i32` | diagnostics in `vise.log`; source-list answers given, `-1` not on sale |
 | `VISE::_STORE_KIT_LOADED` | `0x56495345534B4954` | `u64 item -> i32` | `1` the item's clothing kit is loaded, `0` not (the store locks it), `-1` unknown |
+| `VISE::_STORE_ITEM_SHOW` | `0x5649534553545348` | `u64 item, u64 on -> i32` | `on` `0` takes a `_STORE_ITEM_ADD` item out of every store list, `1` puts it back (it stays registered and priced), so each store can sell its own selection; `1` done, `0` not added, `-1` not ready |
 
 The store menu shows an item only if the outfit fit check accepts its kit; for mod store items
 `_STORE_ITEM_ADD` hooks that check (`0x03EB3960` / `0x03EB39E0`) and answers yes when the game
@@ -117,6 +162,7 @@ refuses only because the item is new to it.
 | `VISE::_ITEM_INFO_COUNT` | `0x5649534549544354` | `-> u32` | number of item records |
 | `VISE::_ITEM_INFO_HASH_AT` | `0x5649534549544841` | `u32 index -> u32` | item hash at a sorted index |
 | `VISE::_GAME_IMAGE_BASE` | `0x5649534547424153` | `-> u64` | load address of the game executable (for `vise.memory.read`) |
+| `VISE::_GAME_MEMORY` | `0x564953454D454D47` | `-> i32` | MB of the game's main memory still free, `-1` unknown; for logs, the game closes when none is left |
 
 ## Typical use
 

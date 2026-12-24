@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -97,7 +98,8 @@ void handle_row_key_capture(PluginRuntime& rt) {
 }
 
 // Fires bound rows: one run per press, only while the menu and every prompt are
-// closed, the game window has focus and the script thread is live. Rows run on
+// closed, the game window has focus and the script thread is live (except
+// for releasing our own pause). Rows run on
 // this thread through MenuUi, exactly as a menu press would (their callbacks
 // queue native work for the script tick).
 void fire_row_key_bindings(PluginRuntime& rt, const vise_menu::HudState& hud) {
@@ -111,6 +113,7 @@ void fire_row_key_bindings(PluginRuntime& rt, const vise_menu::HudState& hud) {
     ctx.menu_open = rt.ui.is_open();
     ctx.text_prompt_open = rt.ui.is_filter_active();
     ctx.natives_ready = hud.natives_ready && hud.script_tick_status == vise_menu::ScriptTickStatus::Live;
+    ctx.allow_resume = !ctx.natives_ready && rt.trainer.game_paused();
     ctx.in_vehicle = hud.in_vehicle;
     ctx.foreground = ctx.enabled && !rt.row_bindings_cache.items.empty() && rt.trainer.is_game_foreground();
     const vise_menu::RowBindingPollResult res =
@@ -268,6 +271,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             // from outside), nothing reports the menu as open any more.
             auto on_overlay_exit = [raw = rt.get()]() {
                 raw->trainer.set_menu_input_state(false, false);
+                raw->trainer.resume_game();
                 raw->trainer.set_hover_preview_selection({});
                 raw->trainer.set_open_menu_page({});
                 vise_menu::global_plugin_menu_registry().set_menu_open(false);
@@ -422,6 +426,29 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_dev_state(
         return VISE_OK;
     } catch (...) {
         *out_len = 0u;
+        return VISE_ERR_INTERNAL;
+    }
+}
+
+VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_dev_action(
+    const char* kind,
+    const char* key) {
+    if (kind == nullptr || kind[0] == '\0') {
+        return VISE_ERR_INVALID_ARG;
+    }
+    if (!g_runtime) {
+        return VISE_ERR_UNAVAILABLE;
+    }
+    try {
+        const auto res = g_runtime->ui.enqueue_dev_action(
+            std::string_view(kind),
+            key ? std::string_view(key) : std::string_view{});
+        if (res == vise::menu::DevActionEnqueueResult::Accepted)
+            return VISE_OK;
+        if (res == vise::menu::DevActionEnqueueResult::DroppedFull)
+            return VISE_ERR_OUT_OF_MEMORY;
+        return VISE_ERR_INVALID_ARG;
+    } catch (...) {
         return VISE_ERR_INTERNAL;
     }
 }

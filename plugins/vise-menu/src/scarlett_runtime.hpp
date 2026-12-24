@@ -12,9 +12,8 @@
 
 namespace vise_menu::scarlett {
 
-// Locates the mapped GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) image
-// in the current process address space by validating its PE64 signature, image
-// size (0x0B06D000), and COFF timestamp (0x6AF783D4). Returns 0 if not loaded.
+// Prefer Core's matched 1.0.2.1 image. Without a host base, search once per
+// session for an executable PE64 mapping with the expected timestamp and RVAs.
 [[nodiscard]] uintptr_t game_image_base() noexcept;
 
 // Seeds or clears the cached 1.0.2.1 image base from the ABI 1.2 host target_image
@@ -269,6 +268,24 @@ inline constexpr uint32_t kPersCharLucia = 0xD058819Fu; // joaat32("player_lucia
 // (0x045156F0), decodes the manager global RVA and flag offset, validates the
 // current byte is a boolean (0 or 1), and writes 0 under SEH.
 [[nodiscard]] bool unlock_protagonist_relationship_level() noexcept;
+
+// Own only the world timer pause requested by this menu. Trainer serializes
+// changes with its state mutex. No script dispatch is needed for either edge.
+class GamePause {
+public:
+    GamePause() = default;
+    GamePause(const GamePause&) = delete;
+    GamePause& operator=(const GamePause&) = delete;
+    ~GamePause() { (void)set(false); }
+
+    [[nodiscard]] bool active() const noexcept { return base_ != 0; }
+    [[nodiscard]] bool resume_pending() const noexcept { return resume_pending_; }
+    [[nodiscard]] bool set(bool paused) noexcept;
+
+private:
+    uintptr_t base_ = 0;
+    bool resume_pending_ = false;
+};
 
 // ---------------------------------------------------------------------------
 // Clock Pause Safety Wrapper (GTA VI 1.0.2.1 CLOCK::PAUSE_CLOCK guard)

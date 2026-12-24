@@ -8,6 +8,11 @@ Thanks for taking an interest in **VISE** (*VI Script Extender*). This guide cov
 - **No static executable patching.** Build-specific metadata belongs in `profiles/*.json`.
 - **Keep the public C ABI clean.** Types crossing module boundaries in `sdk/include/vise.h` must remain pure C11 with fixed-width types, size-tagged structs, and explicit status codes. Keep `sdk/include/vise.hpp` header-only.
 - **Zero warnings.** All first-party targets must compile cleanly with `-DCMAKE_COMPILE_WARNING_AS_ERROR=ON` (MSVC `/W4 /permissive- /utf-8 /WX` and GCC/Clang `-Wall -Wextra -Wpedantic -Werror`).
+- **Stock VISE is the default.** This fork is for gaps stock VISE cannot cover.
+  Put plugin-specific workarounds in ViseTweaks when possible; do not modify the core
+  for a feature that can safely live in the plugin or already exists upstream.
+  Keep fork-only features optional, recheck upstream at every sync, and remove
+  redundant fork behavior instead of maintaining a permanent replacement core.
 
 ## Local Setup & Verification
 

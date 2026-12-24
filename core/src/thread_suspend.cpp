@@ -136,7 +136,11 @@ bool OtherThreadsSuspended::suspend() noexcept
                 const auto known = std::find_if(threads_.begin(), end, [&](const SuspendedThread& thread) {
                     return thread.id == entry.th32ThreadID;
                 });
-                if (known == end &&
+                const auto skip_end =
+                    skipped_ids_.begin() + static_cast<std::ptrdiff_t>(skipped_count_);
+                const bool skipped =
+                    std::find(skipped_ids_.begin(), skip_end, entry.th32ThreadID) != skip_end;
+                if (known == end && !skipped &&
                     (count_ == threads_.size() || !suspend_one(pid, entry.th32ThreadID))) {
                     listed = false;
                     break;
@@ -188,6 +192,7 @@ void OtherThreadsSuspended::resume() noexcept
         (void)CloseHandle(threads_[i].handle);
     }
     count_ = 0;
+    skipped_count_ = 0;
     if (lock_ != nullptr) {
         (void)ReleaseMutex(lock_);
         (void)CloseHandle(lock_);
